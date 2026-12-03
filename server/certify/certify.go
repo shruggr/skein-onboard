@@ -75,8 +75,9 @@ func DeriveKey(master *ec.PrivateKey) (*ec.PrivateKey, error) {
 
 // KeyFromHome: the certifier key of the host whose home is home — its master.key (<home>/master.key,
 // the file host.Start reads or makes: gohost keys.MasterKeyFile) read by keys.ReadKeyFile, which never
-// makes one. Call it AFTER host.Start: on a fresh home the host makes master.key itself, and a home
-// holding a master.key but no store is refused by host.Start as not its own.
+// makes one. Call it AFTER host.Start: on a fresh home the host makes master.key itself. A home holding
+// a master.key and no store (a key brought in, e.g. the released host's, copied) starts on that key and
+// makes its store, so its certifier is the released host's.
 func KeyFromHome(home string) (*ec.PrivateKey, error) {
 	master, err := keys.ReadKeyFile(filepath.Join(home, "master.key"))
 	if err != nil {

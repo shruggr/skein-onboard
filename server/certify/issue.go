@@ -18,6 +18,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
+	"github.com/shruggr/skein/gohost/host"
 )
 
 // issue: one onboard/issue row certified and handed in; caughtUp when it is done (certified now, or
@@ -121,43 +122,59 @@ func (s *Service) body(ctx context.Context, r row) ([]byte, error) {
 // description. An error: nothing was answered (the service closing, the host stopping) or the record
 // could not be made.
 func (s *Service) handIn(handle string, body []byte) (int, string, string, error) {
-	iw, err := s.h.Keys().Wallet(handle)
+	status, _, code, desc, err := handIn(s.ctx, s.h, s.w, s.pub, handle, front.Record{Method: http.MethodPost, Path: CertifiedPath,
+		Headers: map[string]string{"content-type": "application/cbor"}, Body: body})
+	return status, code, desc, err
+}
+
+// handIn: rec as a `signed` request from the certifier key (w, its public key sender) to the instance
+// handle, through h's Front.ServeRecord: [2, "metanet handles envelope"], key "send", counterparty
+// anyone, over dag-cbor {sender, recipient: the instance's identity, nonce, payload} (wp/H2-build.md
+// "THE CONTRACT AS BUILT" 1). The kernel checks the signature; the row's role the key. Its status, its
+// body and, for a refusal, its code and description. An error: nothing was answered (ctx done, the host
+// stopping) or the record could not be made.
+func handIn(ctx context.Context, h *host.Host, w *wallet.CompletedProtoWallet, sender *ec.PublicKey, handle string, rec front.Record) (int, []byte, string, string, error) {
+	iw, err := h.Keys().Wallet(handle)
 	if err != nil {
-		return 0, "", "", err
+		return 0, nil, "", "", err
 	}
-	id, err := iw.GetPublicKey(s.ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	id, err := iw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
 	if err != nil {
-		return 0, "", "", err
+		return 0, nil, "", "", err
 	}
 	recipient := id.PublicKey.Compressed()
-	rec := front.Record{Method: http.MethodPost, Path: CertifiedPath, Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
-		return 0, "", "", err
+		return 0, nil, "", "", err
 	}
-	sender := s.pub.Compressed()
-	pre, err := dagcbor.Encode(map[string]any{"sender": sender, "recipient": recipient, "nonce": nonce, "payload": rec.Payload()})
+	from := sender.Compressed()
+	pre, err := dagcbor.Encode(map[string]any{"sender": from, "recipient": recipient, "nonce": nonce, "payload": rec.Payload()})
 	if err != nil {
-		return 0, "", "", err
+		return 0, nil, "", "", err
 	}
-	sig, err := s.w.CreateSignature(s.ctx, wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
+	sig, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
 		ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "metanet handles envelope"},
 		KeyID:      "send", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone}}, Data: pre}, "")
 	if err != nil {
-		return 0, "", "", err
+		return 0, nil, "", "", err
 	}
-	if rec.Signature, err = dagcbor.Encode(map[string]any{"scheme": "signed", "sender": sender, "recipient": recipient,
+	if rec.Signature, err = dagcbor.Encode(map[string]any{"scheme": "signed", "sender": from, "recipient": recipient,
 		"nonce": nonce, "signature": sig.Signature.Serialize()}); err != nil {
-		return 0, "", "", err
+		return 0, nil, "", "", err
 	}
-	w := httptest.NewRecorder()
-	s.h.Front().ServeRecord(s.ctx, w, handle, 0, rec)
-	if w.Body.Len() == 0 && len(w.Header()) == 0 {
-		// A done context writes nothing (ServeRecord's contract).
-		return 0, "", "", errors.New("no answer (the service closing, or the host stopping)")
+	return serve(ctx, h, handle, rec)
+}
+
+// serve: rec through h's Front.ServeRecord (signed or not): its status, body, refusal code and
+// description; an error when nothing was answered (ServeRecord's contract for a done context).
+func serve(ctx context.Context, h *host.Host, handle string, rec front.Record) (int, []byte, string, string, error) {
+	rw := httptest.NewRecorder()
+	h.Front().ServeRecord(ctx, rw, handle, 0, rec)
+	if rw.Body.Len() == 0 && len(rw.Header()) == 0 {
+		return 0, nil, "", "", errors.New("no answer (the service closing, or the host stopping)")
 	}
-	code, desc := refusal(w.Body.Bytes())
-	return w.Code, code, desc, nil
+	code, desc := refusal(rw.Body.Bytes())
+	return rw.Code, rw.Body.Bytes(), code, desc, nil
 }
 
 // refusal: a refusal body's code and description (the host's JSON {status: "error", code,

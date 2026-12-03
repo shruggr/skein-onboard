@@ -1,0 +1,204 @@
+{
+  "answers": [
+    {
+      "metanetHandles": "1.0",
+      "handle": "1sat",
+      "domain": "1sat.app",
+      "identityKey": "0335271e92e1ee4144ceaef2734970cacb50d58b2f3f2b181f188a14c1293fb83a",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "MXNhdA=="
+        },
+        "subject": "0335271e92e1ee4144ceaef2734970cacb50d58b2f3f2b181f188a14c1293fb83a",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "304402205b2ebeb68b9b3ffc9870fbfa73c5bd8ecf1b8bffaf96ed3d2915fac38573c92b02202afc9cab4de8a4f5a621d545e3a919824358d07e1b76e113a6621c101370c4d8",
+        "serialNumber": "CO5GNNPoEO5TkNED0rivTZY3KsT+pQOyNPd+3IRICuA=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "donkey",
+      "domain": "1sat.app",
+      "identityKey": "02f5f30e93a05d201e74f1a36e73f7fc31bc465dbd526fcf618ce9faac3d1e6e3b",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "ZG9ua2V5"
+        },
+        "subject": "02f5f30e93a05d201e74f1a36e73f7fc31bc465dbd526fcf618ce9faac3d1e6e3b",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "3045022100e4e88c770bfc318a70b092a9c183b242d9866ec0cf62b122b9d9c575fe1bad450220224312cc8a535bb2b5fbad1169f24aa8f746fd2df1765bba47fc735c18da6d36",
+        "serialNumber": "3X9jXSGCUURVKHhUtYdcVjYJ3SJSvxrHGubWBWmhWX8=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false,
+      "profile": {
+        "record": "oWZkb21haW5oMXNhdC5hcHA=",
+        "signature": "30440220222d0e59a1e286840be4db0646a4b18a3ab29a7449d6bd91561042af69df28c00220597c30e9e7d43e5a1bd360e3c6acf70668ccc539f4014525ddc2c86646860205",
+        "protocolID": [
+          1,
+          "metanet handles profile"
+        ],
+        "keyID": "1"
+      }
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "firesat",
+      "domain": "1sat.app",
+      "identityKey": "023274a84b213ec598d5295a410b50332a126a29cbfa9a6802322576685925ce18",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "ZmlyZXNhdA=="
+        },
+        "subject": "023274a84b213ec598d5295a410b50332a126a29cbfa9a6802322576685925ce18",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "30440220069e66d80fe66c0262d22e33037d1969a65b1b58191e72a0816d99569e8bd3b5022046cc21691efafed7f0a85062c0d723e88251428489008723f8fcf684ee4bd957",
+        "serialNumber": "a9IFrjWmP4lL8vtPMvRhqlUPKQPks3KkI7amZz55xsM=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false,
+      "profile": {
+        "record": "oWZkb21haW5oMXNhdC5hcHA=",
+        "signature": "3044022037de02b14dd3ba745ee4d0408fda94d68e0eb3e31bcd8e76421f3c960f1c58e002205a88edd09351f63ff1e35b19021e620198e41cc9d6de155639147c98ab01fb2d",
+        "protocolID": [
+          1,
+          "metanet handles profile"
+        ],
+        "keyID": "1"
+      }
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "game",
+      "domain": "1sat.app",
+      "identityKey": "0246a7856d7822c5aca85606056ee226d1d9f7bba5be5f75718b9a3a0ac653496a",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "Z2FtZQ=="
+        },
+        "subject": "0246a7856d7822c5aca85606056ee226d1d9f7bba5be5f75718b9a3a0ac653496a",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "3045022100dd02acf1972c408faaa37ce21021a65a377f48c3604ed2f921b67d167de0140d02202ff6b738b6ad96fafb5fad14c7c3bf2a80d060abfbdf8190e3045a75094453cc",
+        "serialNumber": "VaTAtmxvcG707oAVJD5VrKXZ1d62Nh0eVi+/Rym7VLk=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "miscel",
+      "domain": "1sat.app",
+      "identityKey": "038ddac2dbdbeb3f0aa6085493dfdd35754b932200f1c8b533b9530d408f76382f",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "bWlzY2Vs"
+        },
+        "subject": "038ddac2dbdbeb3f0aa6085493dfdd35754b932200f1c8b533b9530d408f76382f",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "3045022100f8634b4dc24b22ee891f93ecfbe82dc7d180dd1f307efe35cd4e2847610dfcdb02201371de05c5ffe464efd9fdd04f30d90badd955395cc469cf4d6e92607e115e8d",
+        "serialNumber": "8QdiPZZ0CkEY/ahKNCSVRoIneJXwrtqtaSEDfxH2NHI=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "satchmo",
+      "domain": "1sat.app",
+      "identityKey": "035d303a871116af963a7f2a27690a9c838d15b48c1d63fe410010a9c539ff618d",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "c2F0Y2htbw=="
+        },
+        "subject": "035d303a871116af963a7f2a27690a9c838d15b48c1d63fe410010a9c539ff618d",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "3044022075df5a7557a8ad6d25163408029aacfe3b50f5826e0d491d1d1d194d3c50e6a0022070438e834d3a4f3849cbe9295142deb2b5ea65aebb7374b4f1c05d93e623415a",
+        "serialNumber": "cSr+O4njYpV9Ol/bHsPP3wnWechYigVlXgsDIJ/Huzs=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "satchmogul",
+      "domain": "1sat.app",
+      "identityKey": "03554df599d61416a096edfc3b4515322c3898d6a788d782adc7dc57041beab306",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "c2F0Y2htb2d1bA=="
+        },
+        "subject": "03554df599d61416a096edfc3b4515322c3898d6a788d782adc7dc57041beab306",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "30450221008c87c1a68bfd3c54f1e1d3b429415af36a13b7f46b5dfc22749ecf30bc875bd102204d8c101f7bca5387a67998f5104efc5744be493a4c84f585697c16b7dbb5b550",
+        "serialNumber": "TQy5ly4iPqm53JXNmFQTYR/ZqobdNvPwqGBp/31fFX0=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false
+    },
+    {
+      "metanetHandles": "1.0",
+      "handle": "shruggr",
+      "domain": "1sat.app",
+      "identityKey": "022bdd03910e48bb6e16191bd3ab5a56889248d3e63dd278c7b2b18a9ad12dc084",
+      "certificate": {
+        "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+        "fields": {
+          "domain": "MXNhdC5hcHA=",
+          "handle": "c2hydWdncg=="
+        },
+        "subject": "022bdd03910e48bb6e16191bd3ab5a56889248d3e63dd278c7b2b18a9ad12dc084",
+        "certifier": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef",
+        "signature": "30440220420a5214fe8f9119a6904b6ccc36959c539a56114f023852fe53683bdf95fcc002207e56a6496d690b833d7f0e4b50590bff7703202f5fe94c14eea87f8ef2ffbdda",
+        "serialNumber": "trP3FvXdzcskbUOFzuRXpy4uSm2zoVPT1qu6e3qNpbU=",
+        "revocationOutpoint": "0000000000000000000000000000000000000000000000000000000000000000.0"
+      },
+      "messagebox": "https://accounts.1sat.app/messagebox",
+      "ttl": 300,
+      "revoked": false
+    }
+  ],
+  "manifest": {
+    "metanet": {
+      "trust": {
+        "name": "1sat.app",
+        "note": "handles and mailboxes for 1sat.app",
+        "publicKey": "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef"
+      },
+      "handles": {
+        "version": "1.0",
+        "resolve": "https://id.1sat.app/.well-known/metanet-handles/resolve",
+        "search": "https://id.1sat.app/.well-known/metanet-handles/search"
+      }
+    }
+  }
+}

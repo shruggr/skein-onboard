@@ -3,7 +3,7 @@
 The host's **BRC-169 server**, a [skein](https://github.com/shruggr/skein) app (skein `next`,
 event-first): it registers handles (`name@domain` → an identity key), keeps each holder's signed
 profile, and answers resolve, search and the manifest. Its storage is facts and nothing else; there is
-no head. Version **0.6.0**. The certificates are issued by the host's certifier, a service outside the
+no head. Version **0.7.0**. The certificates are issued by the host's certifier, a service outside the
 instance (go-sdk's BRC-52 code over the host's certifier key); this app decides every binding and keeps
 what the certifier hands back.
 
@@ -14,6 +14,7 @@ what the certifier hands back.
 | `/onboard/register` | request, `user` | `onboard.registrable` / `onboard.registrable` | `onboard.register` |
 | `/onboard/profile` | request, `user` | `onboard.profilable` | `onboard.profile` |
 | `/onboard/certified` | request, `onboard.certifier` | `onboard.certifiable` | `onboard.certified` |
+| `/onboard/imported` | request, `onboard.certifier` | `onboard.importable` / `onboard.importable` | `onboard.imported` |
 | `/onboard/resolve` | read, `anyone` | — | `onboard.resolve` |
 | `/onboard/search` | read, `anyone` | — | `onboard.search` |
 | `/onboard/manifest.json` | read, `anyone` | — | `onboard.manifest` |
@@ -35,6 +36,7 @@ a host is made from, or root's `kernel.grant`). Per-deployment settings are `con
 | `onboard/key/<hex>` | key (its first registration) | `{handle, subject, at, request}` |
 | `onboard/issue` | issue | `{handle, domain, subject, messagebox, serialNumber, binding: CID, at, request}` |
 | `onboard/certificate/<h>` | certified issue | `{handle, domain, subject, messagebox, serialNumber, issue: CID, binding: CID, certificate, holder: {certificate, keyringForSubject}, at, request}` |
+| `onboard/certificate/<h>` | imported registration | `{handle, domain, subject, messagebox, serialNumber, binding: CID, certificate, at, request}` (no `issue`, no `holder`) |
 | `onboard/certified` | certified issue | `{handle, serialNumber, issue: CID, place: {s, i, thread}, at, request}` |
 | `onboard/profile/<h>` | profile written | `{handle, subject, profile: bytes, signature: bytes, at, request}` |
 
@@ -65,6 +67,25 @@ domain; refusals 400 `ERR_CERTIFIED_BODY`, `ERR_NO_ISSUE`, `ERR_CERTIFICATE`, 40
 step emits `onboard/certificate/<h>` and `onboard/certified` and answers `{certified: <serial>}`; the
 certificate fact resumes the waiting registration, which answers `{handle, domain, identityKey,
 messagebox, certificate: <the holder's copy>, keyringForSubject}`.
+
+## Importing
+
+A host on the same master key as an earlier host (so the same certifier key) files that host's
+registrations as they are, so the certificates their holders keep stay the ones in use: the host's
+one-time import (`certify.Import`, below; in 1sat-accounts `skein-accounts import`) hands each in as a
+`signed` request from the certifier key: `POST /onboard/imported`, `content-type: application/cbor`,
+`{handle, identityKey: <hex>, certificate: <the resolver's copy, exactly as issued>}`. The import has
+checked the certificate's signature with go-sdk before; `importable` (check and recheck) checks its shape,
+its subject the identityKey, its fields base64 of the handle and this domain, its certifier the sender, and
+refuses, nothing written: 405 `ERR_METHOD`, 401 `ERR_UNSIGNED`, 400 `ERR_IMPORT_BODY`, 409
+`ERR_HANDLE_RESERVED`, 400 `ERR_CERTIFICATE`, 409 `ERR_HANDLE_TAKEN` (another key holds the handle), 409
+`ERR_IMPORTED` (this certificate is filed already), 409 `ERR_REGISTERED` (the handle is this key's here with
+another certificate), 409 `ERR_KEY_HAS_HANDLE`, 503 `ERR_NO_MESSAGEBOX`. The step emits the binding (its
+serial the certificate's, its messagebox the configured one), the key's fact and the certificate fact, and
+answers `{handle, identityKey, imported: <serial>}`. It emits no `onboard/issue` and no
+`onboard/certified`: the certifier issues nothing for it. An imported registration has no holder's copy
+here (its holder has it from the host that issued it); its holder may register the handle again for a new
+certificate. A holder's signed profile is carried by the import through `POST /onboard/profile`, unchanged.
 
 ## Reading
 
@@ -106,6 +127,12 @@ err = svc.Start(h, key)
 // … serve h.Front() …
 svc.Close() // then h.Front().Stopping(), the HTTP server's Shutdown, h.Stop
 ```
+
+`certify.ParseAnswers` reads an import file (a JSON array of BRC-169 resolutions) and `certify.Import(ctx,
+h, key, instance, answers)` files them (see "Importing"): every certificate verified with go-sdk
+(`Certificate.Verify`) against the certifier key first — one failing, nothing is handed in — then each
+handed in to `/onboard/imported`, an answer imported before skipped (409 `ERR_IMPORTED`), and its profile,
+when the resolution carries one and the handle has none here, handed to `/onboard/profile` as it is.
 
 The key is the master key's BRC-42 child `[2, "skein provider"]`, key ID `certifier`, counterparty self
 (the released host's), so a host keeping its `master.key` keeps its certifier. Its public key

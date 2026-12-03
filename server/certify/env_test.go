@@ -46,9 +46,9 @@ func repo(t *testing.T) string {
 	return r
 }
 
-// appCopy: zig-out/dist/onboard copied, its config.onboard for the test deployment; FAILS when the
-// dist is missing.
-func appCopy(t *testing.T) string {
+// appCopy: zig-out/dist/onboard copied, its config.onboard for the test deployment (its domain
+// `domain`, "" → localhost); FAILS when the dist is missing.
+func appCopy(t *testing.T, domain string) string {
 	t.Helper()
 	dist := filepath.Join(repo(t), "zig-out", "dist", "onboard")
 	if _, err := os.Stat(filepath.Join(dist, "etc", "app.json")); err != nil {
@@ -67,7 +67,10 @@ func appCopy(t *testing.T) string {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	m["config"] = map[string]any{"onboard": map[string]any{"domain": "localhost", "origin": "http://accounts.localhost",
+	if domain == "" {
+		domain = "localhost"
+	}
+	m["config"] = map[string]any{"onboard": map[string]any{"domain": domain, "origin": "http://accounts.localhost",
 		"messagebox": "http://accounts.localhost/messagebox", "name": "test host"}}
 	b, _ = json.MarshalIndent(m, "", "  ")
 	if err := os.Chmod(p, 0o644); err != nil {
@@ -80,8 +83,8 @@ func appCopy(t *testing.T) string {
 }
 
 // image: this repository's image (the kernel's rows, the app's root rows) over the app copy, with
-// `certifier` granted onboard.certifier ("" : no grant).
-func image(t *testing.T, certifier string) string {
+// `certifier` granted onboard.certifier ("" : no grant), the app's domain `domain` ("" → localhost).
+func image(t *testing.T, certifier, domain string) string {
 	t.Helper()
 	img := filepath.Join(repo(t), "image", "etc")
 	routes, err := os.ReadFile(filepath.Join(img, "routes.json"))
@@ -105,7 +108,7 @@ func image(t *testing.T, certifier string) string {
 		t.Fatal(err)
 	}
 	c, _ := json.Marshal(cfg)
-	a, _ := json.Marshal(map[string]any{"install": []string{appCopy(t)}, "routes": apps.Routes})
+	a, _ := json.Marshal(map[string]any{"install": []string{appCopy(t, domain)}, "routes": apps.Routes})
 	for f, v := range map[string][]byte{"routes.json": routes, "config.json": c, "apps.json": a} {
 		if err := os.WriteFile(filepath.Join(dir, "etc", f), v, 0o644); err != nil {
 			t.Fatal(err)
@@ -147,6 +150,7 @@ type opts struct {
 	noGrant    bool          // the image grants no key onboard.certifier
 	noStart    bool          // the service is not started (its hook ignores everything)
 	answerWait time.Duration // the front's; 0 → its default
+	domain     string        // the app's config.onboard.domain; "" → localhost
 	// notices wraps the service's hook (nil: the service's own).
 	notices func(s *Service) func(string, []pool.Notice)
 }
@@ -191,7 +195,7 @@ func newEnv(t *testing.T, o opts) *env {
 		if o.noGrant {
 			grant = ""
 		}
-		if _, err := h.Maker().Create(context.Background(), handle, image(t, grant)); err != nil {
+		if _, err := h.Maker().Create(context.Background(), handle, image(t, grant, o.domain)); err != nil {
 			t.Fatal(err)
 		}
 	}

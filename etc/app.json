@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "onboard",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "programs": {
     "onboard": "bin/onboard.wasm"
   },
@@ -11,7 +11,7 @@
     }
   },
   "roles": {
-    "certifier": "hands in the certificates the host's certifier issued for this app's registrations"
+    "certifier": "hands in the certificates the host's certifier issued for this app's registrations, and the registrations it certified before this host (import)"
   },
   "routes": [
     {
@@ -37,6 +37,14 @@
       "handler": "onboard.certified"
     },
     {
+      "kind": "request",
+      "path": "/onboard/imported",
+      "role": "onboard.certifier",
+      "checks": ["onboard.importable"],
+      "recheck": "onboard.importable",
+      "handler": "onboard.imported"
+    },
+    {
       "kind": "read",
       "path": "/onboard/resolve",
       "role": "anyone",
@@ -55,5 +63,5 @@
       "handler": "onboard.manifest"
     }
   ],
-  "description": "The host's BRC-169 server (skein next, event-first). Its storage is facts, no head: onboard/handle/<handle> (one per issue: the binding {handle, domain, subject, messagebox, serialNumber}), onboard/key/<key hex> (the key's one handle), onboard/issue (the certifier's queue), onboard/certificate/<handle> and onboard/certified (one each per certified issue), onboard/profile/<handle> (the holder's signed profile). POST /onboard/register (signed, role user; check and recheck onboard.registrable: the body {username, identityKey, signature} — identityKey the caller's, signed under [2, \"skein register\"] over \"register <username>@<domain>\" — a free or own handle, one handle per key; a refusal writes nothing) emits the binding, the key's fact and the issue, then waits for onboard/certificate/<handle>: the host's certifier issues the BRC-52 certificate (both copies) and hands it in as a `signed` request to POST /onboard/certified (role onboard.certifier; check onboard.certifiable: application/cbor {issue, place, certificate, holder: {certificate, keyringForSubject}}, each copy naming the issue's type, serial, subject and the sender as certifier), whose step emits the certificate facts and so answers the registration with {handle, domain, identityKey, messagebox, certificate, keyringForSubject}. The serial number is base64 of the SHA-256 digest of the registration request record's CID. POST /onboard/profile (signed, role user; check onboard.profilable: {handle, record, signature}, the record signed by the handle's key) emits onboard/profile/<handle>. Reads (anyone): /onboard/resolve (BRC-169 §5.2; 503 unavailable while a handle has no certificate yet), /onboard/search (by handle prefix), /onboard/manifest.json (§5.1, the certifier key the one holder of onboard.certifier). config.onboard: domain, origin, messagebox, name, note, icon, ordfs."
+  "description": "The host's BRC-169 server (skein next, event-first). Its storage is facts, no head: onboard/handle/<handle> (one per issue: the binding {handle, domain, subject, messagebox, serialNumber}), onboard/key/<key hex> (the key's one handle), onboard/issue (the certifier's queue), onboard/certificate/<handle> and onboard/certified (one each per certified issue), onboard/profile/<handle> (the holder's signed profile); an imported registration has the binding, the key's fact and onboard/certificate/<handle> (no issue, no holder copy), no onboard/issue and no onboard/certified. POST /onboard/register (signed, role user; check and recheck onboard.registrable: the body {username, identityKey, signature} — identityKey the caller's, signed under [2, \"skein register\"] over \"register <username>@<domain>\" — a free or own handle, one handle per key; a refusal writes nothing) emits the binding, the key's fact and the issue, then waits for onboard/certificate/<handle>: the host's certifier issues the BRC-52 certificate (both copies) and hands it in as a `signed` request to POST /onboard/certified (role onboard.certifier; check onboard.certifiable: application/cbor {issue, place, certificate, holder: {certificate, keyringForSubject}}, each copy naming the issue's type, serial, subject and the sender as certifier), whose step emits the certificate facts and so answers the registration with {handle, domain, identityKey, messagebox, certificate, keyringForSubject}. The serial number is base64 of the SHA-256 digest of the registration request record's CID. POST /onboard/imported (signed, role onboard.certifier: the host's one-time import; check and recheck onboard.importable: application/cbor {handle, identityKey, certificate}, the certificate exactly as the certifier issued it, its signature checked by the import with go-sdk before it is handed in; here its shape, its subject the identityKey, its fields base64 of the handle and this domain, its certifier the sender; refusals 400 ERR_IMPORT_BODY, ERR_CERTIFICATE, 409 ERR_HANDLE_RESERVED, ERR_IMPORTED (the same certificate filed already: nothing written), ERR_REGISTERED, ERR_HANDLE_TAKEN, ERR_KEY_HAS_HANDLE, 503 ERR_NO_MESSAGEBOX) emits the binding (its serialNumber the certificate's, its messagebox the configured one), the key's fact and onboard/certificate/<handle>, and answers {handle, identityKey, imported: <serial>}. POST /onboard/profile (signed, role user; check onboard.profilable: {handle, record, signature}, the record signed by the handle's key) emits onboard/profile/<handle>. Reads (anyone): /onboard/resolve (BRC-169 §5.2; 503 unavailable while a handle has no certificate yet), /onboard/search (by handle prefix), /onboard/manifest.json (§5.1, the certifier key the one holder of onboard.certifier). config.onboard: domain, origin, messagebox, name, note, icon, ordfs."
 }
