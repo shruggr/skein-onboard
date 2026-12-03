@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "onboard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "programs": {
     "onboard": "bin/onboard.wasm"
   },
@@ -10,97 +10,50 @@
       "domain": "localhost"
     }
   },
-  "provides": [
-    {
-      "interface": "onboard/1",
-      "functions": {
-        "create": {
-          "writes": true,
-          "args": {
-            "handle": "string",
-            "image?": "string",
-            "claim": {
-              "message": "map",
-              "body": "bytes"
-            }
-          },
-          "answer": {
-            "handle": "string",
-            "identity": "string",
-            "url": "string"
-          }
-        }
-      }
-    }
-  ],
-  "requires": [],
-  "filters": {
-    "resolve": "onboard.resolve",
-    "search": "onboard.search",
-    "manifest": "onboard.manifest",
-    "paymail": "onboard.paymail"
-  },
   "roles": {
-    "user": [
-      "call",
-      "register",
-      "profile"
-    ]
+    "certifier": "hands in the certificates the host's certifier issued for this app's registrations"
   },
   "routes": [
     {
-      "transport": "http",
-      "address": "/call",
-      "filters": [
-        "kernel.brc104"
-      ],
-      "handler": "onboard.call"
-    },
-    {
-      "transport": "http",
-      "address": "/register",
-      "filters": [
-        "kernel.brc104"
-      ],
+      "kind": "request",
+      "path": "/onboard/register",
+      "role": "user",
+      "checks": ["onboard.registrable"],
+      "recheck": "onboard.registrable",
       "handler": "onboard.register"
     },
     {
-      "transport": "http",
-      "address": "/profile",
-      "filters": [
-        "kernel.brc104"
-      ],
+      "kind": "request",
+      "path": "/onboard/profile",
+      "role": "user",
+      "checks": ["onboard.profilable"],
       "handler": "onboard.profile"
     },
     {
-      "transport": "http",
-      "address": "/resolve",
-      "filters": [
-        "resolve"
-      ]
+      "kind": "request",
+      "path": "/onboard/certified",
+      "role": "onboard.certifier",
+      "checks": ["onboard.certifiable"],
+      "handler": "onboard.certified"
     },
     {
-      "transport": "http",
-      "address": "/search",
-      "filters": [
-        "search"
-      ]
+      "kind": "read",
+      "path": "/onboard/resolve",
+      "role": "anyone",
+      "handler": "onboard.resolve"
     },
     {
-      "transport": "http",
-      "address": "/manifest.json",
-      "filters": [
-        "manifest"
-      ]
+      "kind": "read",
+      "path": "/onboard/search",
+      "role": "anyone",
+      "handler": "onboard.search"
     },
     {
-      "transport": "http",
-      "address": "/bsvalias/id/",
-      "prefix": true,
-      "filters": [
-        "paymail"
-      ]
+      "kind": "read",
+      "path": "/onboard/manifest.json",
+      "role": "anyone",
+      "handler": "onboard.manifest"
     }
   ],
-  "description": "The onboarding app (shruggr/skein#90, #113), installed in the host skein. POST /onboard/call {fn: \"onboard.create\", args: {handle, image?, claim}} over any BRC-104 session (filter kernel.brc104, role user) asks the host's instance manager for a skein, passing the caller's own signed claim {message, body} (a message in box claim naming no recipient, shruggr/skein#127), which the manager forwards into it as its first entry: the claim grants root in the new skein to its signer; POST /onboard/register {username, identityKey, signature} (kernel.brc104, role user; signed over \"register <username>@<domain>\") certifies the handle for the key with no instance made: its messagebox is config.onboard.messagebox (the host skein's messagebox app, which hosts the keys recorded in onboard/index). Each handle is certified through the host's certifier and recorded under onboard/handles/<handle>, and the app serves BRC-169 from those records by read routes (shruggr/skein#143: its filters answer \u2014 anyone, signed or not, nothing logged): /onboard/manifest.json, /onboard/resolve, /onboard/search, the paymail PKI at /onboard/bsvalias/id/ \u2014 with the holders' signed profiles (POST /onboard/profile: kernel.brc104, role user, the body signed by the handle's key: it writes). config.onboard.domain is the host's one handle domain."
+  "description": "The host's BRC-169 server (skein next, event-first). Its storage is facts, no head: onboard/handle/<handle> (one per issue: the binding {handle, domain, subject, messagebox, serialNumber}), onboard/key/<key hex> (the key's one handle), onboard/issue (the certifier's queue), onboard/certificate/<handle> and onboard/certified (one each per certified issue), onboard/profile/<handle> (the holder's signed profile). POST /onboard/register (signed, role user; check and recheck onboard.registrable: the body {username, identityKey, signature} — identityKey the caller's, signed under [2, \"skein register\"] over \"register <username>@<domain>\" — a free or own handle, one handle per key; a refusal writes nothing) emits the binding, the key's fact and the issue, then waits for onboard/certificate/<handle>: the host's certifier issues the BRC-52 certificate (both copies) and hands it in as a `signed` request to POST /onboard/certified (role onboard.certifier; check onboard.certifiable: application/cbor {issue, place, certificate, holder: {certificate, keyringForSubject}}, each copy naming the issue's type, serial, subject and the sender as certifier), whose step emits the certificate facts and so answers the registration with {handle, domain, identityKey, messagebox, certificate, keyringForSubject}. The serial number is base64 of the SHA-256 digest of the registration request record's CID. POST /onboard/profile (signed, role user; check onboard.profilable: {handle, record, signature}, the record signed by the handle's key) emits onboard/profile/<handle>. Reads (anyone): /onboard/resolve (BRC-169 §5.2; 503 unavailable while a handle has no certificate yet), /onboard/search (by handle prefix), /onboard/manifest.json (§5.1, the certifier key the one holder of onboard.certifier). config.onboard: domain, origin, messagebox, name, note, icon, ordfs."
 }

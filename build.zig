@@ -1,10 +1,13 @@
-// skein-onboard (shruggr/skein#90): the onboarding app, installed in the host
-// skein. Zig 0.16.0, wasm32-wasi, over the SDK (skein-sdk: `cbor`, `sk`, `secp`,
-// `app`, `dagjson`).
+// skein-onboard: the host's BRC-169 server, a skein app (skein next, event-first). Zig 0.16.0,
+// wasm32-wasi, over the SDK (skein-sdk: `cbor`, `sk`, `app`, `check`, `dagjson`, `secp`) — a path
+// dependency on the local skein-sdk `next` worktree while `next` is local.
 //
 //   zig build        → zig-out/bin/onboard.wasm
 //   zig build bin    the same, written to bin/onboard.wasm (the app tree's module; committed)
-//   zig build test   the body's checks, the policy, the answers — natively
+//   zig build test   natively: the names, the decisions (register, certified, profile), the
+//                    facts, the answers (resolve, search, the manifest), the manifest file
+//   zig build dist   zig-out/dist/onboard/: the app as a host installs it (etc/app.json and the
+//                    committed bin/onboard.wasm, nothing else): the folder image/etc/apps.json names
 //
 // The build is reproducible: bin/onboard.wasm is what `zig build bin` writes.
 const std = @import("std");
@@ -18,13 +21,28 @@ pub fn build(b: *std.Build) void {
     bin.addCopyFileToSource(exe.getEmittedBin(), "bin/onboard.wasm");
     b.step("bin", "write the module into the app tree: bin/onboard.wasm").dependOn(&bin.step);
 
-    const tests = b.addTest(.{ .root_module = module(b, b.standardTargetOptions(.{}), .Debug, false) });
-    const test_step = b.step("test", "The body's checks, the policy, the answers");
+    const dist = b.step("dist", "zig-out/dist/onboard/: etc/app.json and the committed bin/onboard.wasm, the clean install folder");
+    dist.dependOn(&b.addInstallFile(b.path("etc/app.json"), "dist/onboard/etc/app.json").step);
+    dist.dependOn(&b.addInstallFile(b.path("bin/onboard.wasm"), "dist/onboard/bin/onboard.wasm").step);
+
+    // The manifest the tests check, copied at build time.
+    const wf = b.addWriteFiles();
+    _ = wf.addCopyFile(b.path("etc/app.json"), "app.json");
+    const app_json = wf.add("app_json.zig",
+        \\//! etc/app.json (copied at build time).
+        \\pub const text = @embedFile("app.json");
+        \\
+    );
+    const test_mod = module(b, b.standardTargetOptions(.{}), .Debug, false);
+    test_mod.addImport("app_json", b.createModule(.{ .root_source_file = app_json }));
+    const tests = b.addTest(.{ .root_module = test_mod });
+    const test_step = b.step("test", "natively: the names, the decisions, the facts, the answers, the manifest file");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
 fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
-    const sdk = b.dependency("skein_sdk", .{ .target = t, .optimize = o, .wallet = false });
+    // No wallet and no chain: the codecs, the signature checks and the program helpers (bsvz is never fetched).
+    const sdk = b.dependency("skein_sdk", .{ .target = t, .optimize = o, .wallet = false, .chain = false });
     return b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = t,
@@ -34,6 +52,7 @@ fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMod
             .{ .name = "cbor", .module = sdk.module("cbor") },
             .{ .name = "sk", .module = sdk.module("sk") },
             .{ .name = "app", .module = sdk.module("app") },
+            .{ .name = "check", .module = sdk.module("check") },
             .{ .name = "dagjson", .module = sdk.module("dagjson") },
             .{ .name = "secp", .module = sdk.module("secp") },
         },
