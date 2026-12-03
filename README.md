@@ -86,3 +86,33 @@ zig build bin    # bin/onboard.wasm (committed; reproducible)
 zig build dist   # zig-out/dist/onboard: the folder image/etc/apps.json installs
 skein create -home <home> accounts <this folder>/image   # against a running `skein run`
 ```
+
+## The certifier service (`server/certify`)
+
+A Go module beside the app (`github.com/shruggr/skein-onboard/server`; gohost by `replace` to
+`../../wt-skein-next/gohost` while skein `next` is local): the host-side service that issues the
+certificates. It is a notice consumer of a gohost host (`host.Config.Notices`): an `emit` of
+`onboard/issue` (or a `failed` notice) wakes the instance's follower, which reads `onboard/issue` from its
+marker (after a start: the `place` of `latest onboard/certified`), makes both BRC-52 copies with go-sdk's
+`auth/certificates`, and hands each in as a `signed` request to `/onboard/certified` through
+`Front.ServeRecord`. At `Start` it scans every instance holding the onboard app, so an issue left from
+before a restart is certified with no new notice.
+
+```go
+svc := certify.New(certify.Config{Log: log})
+h, err := host.Start(ctx, host.Config{Home: home, Notices: svc.Notices /* , … */})
+key, err := certify.KeyFromHome(home) // after host.Start: <home>/master.key, never made here
+err = svc.Start(h, key)
+// … serve h.Front() …
+svc.Close() // then h.Front().Stopping(), the HTTP server's Shutdown, h.Stop
+```
+
+The key is the master key's BRC-42 child `[2, "skein provider"]`, key ID `certifier`, counterparty self
+(the released host's), so a host keeping its `master.key` keeps its certifier. Its public key
+(`svc.PublicKey()`, or `certify.KeyFromHome(home).PubKey()`) is granted the role `onboard.certifier` by the
+image the instance is made from (`etc/config.json` `{"grants": {"onboard.certifier": ["<hex>"]}}`) or by
+root's `kernel.grant`; the app's manifest publishes it.
+
+Tests (`cd server && go test -race ./...`, after `zig build dist`): `SKEIN_NODE_MODULES` (a node_modules
+with `@bsv/sdk`) for the stock-client parts; `SKEIN_1SAT_SDK_DIR` (a 1sat-sdk checkout, read only) for the
+stock `@bsv/wallet-toolbox` Wallet acquiring the certificate.
