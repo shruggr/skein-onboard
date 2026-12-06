@@ -105,8 +105,13 @@ Zig 0.16.0 (mise). The SDK is the local `../wt-skein-sdk-next` worktree (a path 
 zig build test   # natively
 zig build bin    # bin/onboard.wasm (committed; reproducible)
 zig build dist   # zig-out/dist/onboard: the folder image/etc/apps.json installs
-skein create -home <home> accounts <this folder>/image   # against a running `skein run`
 ```
+
+An instance is made through a running `skein run`'s host instance (skein design section 8): the run names the
+image (`skein run -home <home> -image onboard=<this folder>/image`), a wallet claims the host instance
+(`1sat authfetch POST http://host.localhost:<port>/kernel/claim --body-hex a0`: its first claimant is root) and
+asks `1sat authfetch POST http://host.localhost:<port>/host/create --body '{"handle":"accounts","image":"onboard"}'`.
+The key that signed the create is root of the new instance.
 
 ## The certifier service (`server/certify`)
 

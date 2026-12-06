@@ -49,7 +49,11 @@ func TestKey(t *testing.T) {
 		t.Fatal("a second KeyFromHome read another key")
 	}
 	pub := hex.EncodeToString(k.PubKey().Compressed())
-	iw, err := keys.Master(master, 0).Wallet(handle)
+	ks, err := keys.Master(master, "", 0) // "": each instance's key by its handle, as the host derives it
+	if err != nil {
+		t.Fatal(err)
+	}
+	iw, err := ks.Wallet(handle)
 	if err != nil {
 		t.Fatal(err)
 	}
