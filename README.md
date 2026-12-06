@@ -9,12 +9,12 @@ what the certifier hands back.
 
 ## Rows
 
-| path | kind, role | checks / recheck | handler |
+| path | kind, role | checks | handler |
 |---|---|---|---|
-| `/onboard/register` | request, `user` | `onboard.registrable` / `onboard.registrable` | `onboard.register` |
+| `/onboard/register` | request, `user` | `onboard.registrable` | `onboard.register` |
 | `/onboard/profile` | request, `user` | `onboard.profilable` | `onboard.profile` |
 | `/onboard/certified` | request, `onboard.certifier` | `onboard.certifiable` | `onboard.certified` |
-| `/onboard/imported` | request, `onboard.certifier` | `onboard.importable` / `onboard.importable` | `onboard.imported` |
+| `/onboard/imported` | request, `onboard.certifier` | `onboard.importable` | `onboard.imported` |
 | `/onboard/resolve` | read, `anyone` | — | `onboard.resolve` |
 | `/onboard/search` | read, `anyone` | — | `onboard.search` |
 | `/onboard/manifest.json` | read, `anyone` | — | `onboard.manifest` |
@@ -50,8 +50,8 @@ anyone, over `register <username>@<domain>`. `registrable` refuses, with nothing
 `{status: "error", code, description}`): 405 `ERR_METHOD`, 401 `ERR_UNSIGNED`, 400
 `ERR_INVALID_REGISTRATION`, 403 `ERR_IDENTITY_MISMATCH`, 401 `ERR_REGISTRATION_SIGNATURE`, 409
 `ERR_HANDLE_RESERVED` (`id`, `host`), 409 `ERR_KEY_HAS_HANDLE`, 409 `ERR_HANDLE_TAKEN`, 503
-`ERR_NO_MESSAGEBOX`. It runs again as the row's recheck at the tip, so of two registrations of one name
-racing, the second is refused. The step emits the binding, the key's fact (first time), the issue, and
+`ERR_NO_MESSAGEBOX`. The commit lands only if the instance's head is still the one the check read, so of
+two registrations of one name racing, the second is checked again and refused. The step emits the binding, the key's fact (first time), the issue, and
 waits on `onboard/certificate/<h>`. A key registering its own handle again gets a new issue (a new serial,
 the handle's messagebox kept).
 
@@ -75,7 +75,7 @@ registrations as they are, so the certificates their holders keep stay the ones 
 one-time import (`certify.Import`, below; in 1sat-accounts `skein-accounts import`) hands each in as a
 `signed` request from the certifier key: `POST /onboard/imported`, `content-type: application/cbor`,
 `{handle, identityKey: <hex>, certificate: <the resolver's copy, exactly as issued>}`. The import has
-checked the certificate's signature with go-sdk before; `importable` (check and recheck) checks its shape,
+checked the certificate's signature with go-sdk before; `importable` (the row's check) checks its shape,
 its subject the identityKey, its fields base64 of the handle and this domain, its certifier the sender, and
 refuses, nothing written: 405 `ERR_METHOD`, 401 `ERR_UNSIGNED`, 400 `ERR_IMPORT_BODY`, 409
 `ERR_HANDLE_RESERVED`, 400 `ERR_CERTIFICATE`, 409 `ERR_HANDLE_TAKEN` (another key holds the handle), 409

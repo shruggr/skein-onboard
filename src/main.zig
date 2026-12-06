@@ -4,12 +4,12 @@
 //!
 //! The rows (etc/app.json; the image puts the public paths at its root, image/etc/apps.json):
 //!
-//!   POST /onboard/register   request, role user, check + recheck onboard.registrable → step register
+//!   POST /onboard/register   request, role user, check onboard.registrable → step register
 //!   POST /onboard/profile    request, role user, check onboard.profilable → step profile
 //!   POST /onboard/certified  request, role onboard.certifier (a `signed` request from the host's
 //!                            certifier), check onboard.certifiable → step certified
 //!   POST /onboard/imported   request, role onboard.certifier (a `signed` request from the host's
-//!                            import), check + recheck onboard.importable → step imported
+//!                            import), check onboard.importable → step imported
 //!   GET  /onboard/resolve    read, anyone → resolve       (BRC-169 §5.2, §5.3)
 //!   GET  /onboard/search     read, anyone → search        (BRC-169 §5.6, by handle prefix)
 //!   GET  /onboard/manifest.json  read, anyone → manifest  (BRC-169 §5.1)
@@ -28,8 +28,9 @@
 //!
 //! A registration: `registrable` refuses (nothing written) a malformed body, a key other than the
 //! caller's, a registration signature that does not verify, a reserved name, a key holding another
-//! handle, a handle another key holds — as the row's check, and again as its recheck at the tip under
-//! the instance's one writer, so of two racing registrations of a name the second is refused. Its
+//! handle, a handle another key holds — as the row's check; the commit lands only if the instance's
+//! head is still the one the check read, so of two racing registrations of a name the second is
+//! checked again and refused. Its
 //! step emits the binding, the key's fact (first time), the issue, and waits on
 //! `onboard/certificate/<h>`. The host's certifier (a service outside the instance) reads the issue,
 //! issues the BRC-52 certificate (both copies) and hands it in as a `signed` request to
@@ -399,7 +400,7 @@ pub fn registrationSigned(a: Allocator, r: Registration, domain: []const u8) !bo
 }
 
 /// The registration as `registrable` decides it, over the latest `onboard/key/<hex>` (`key_rec`) and
-/// `onboard/handle/<h>` (`bind_rec`) facts — pure, the check's, the recheck's and the step's.
+/// `onboard/handle/<h>` (`bind_rec`) facts — pure, the check's and the step's.
 pub const RegDecision = union(enum) { ok: Registration, refused: Refuse };
 
 pub fn registration(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config, key_rec: ?Value, bind_rec: ?Value) !RegDecision {
@@ -441,7 +442,7 @@ fn decideRegistration(a: Allocator, x: Value, principal: ?[]const u8, cfg: Confi
     return registration(a, x, principal, cfg, key_rec, bind_rec);
 }
 
-/// `registrable`: the register row's check and recheck.
+/// `registrable`: the register row's check.
 fn registrable(a: Allocator, arg: Value) !Value {
     return switch (try decideRegistration(a, arg, principalOf(arg), try config(a))) {
         .ok => check.pass(a, .{}),
@@ -513,7 +514,7 @@ fn register(a: Allocator, in: Value) !void {
     const bind_rec: ?Value = if (r) |x| try latest(a, try handleName(a, x.username)) else null;
     const reg = switch (try registration(a, args, caller, cfg, key_rec, bind_rec)) {
         .ok => |x| x,
-        // Cannot be after the recheck at this same tip; answered as the check would refuse it.
+        // Cannot be after the check at this same head; answered as the check would refuse it.
         .refused => |x| return sk.answer(a, try errorAnswer(a, x)),
     };
     const serial = try serialOf(a, request);
@@ -722,7 +723,7 @@ fn sameCertificate(x: ?Value, y: Value) bool {
 
 /// The imported request as `importable` decides it (pure), over the latest `onboard/key/<hex>`
 /// (`key_rec`), `onboard/handle/<h>` (`bind_rec`) and `onboard/certificate/<h>` (`cert_rec`) facts —
-/// the check's, the recheck's and the step's. The certificate's signature is NOT checked here (the
+/// the check's and the step's. The certificate's signature is NOT checked here (the
 /// host's import checked it with go-sdk before handing it in); its shape is, its fields name this handle
 /// and this domain, its subject is the identity key, and its certifier is the key that signed the
 /// request (which the row's role admits only when it holds onboard.certifier).
@@ -769,7 +770,7 @@ fn decideImport(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config) !Im
     return importDecision(a, x, principal, cfg, key_rec, bind_rec, cert_rec);
 }
 
-/// `importable`: the imported row's check and recheck.
+/// `importable`: the imported row's check.
 fn importable(a: Allocator, arg: Value) !Value {
     return switch (try decideImport(a, arg, principalOf(arg), try config(a))) {
         .ok => check.pass(a, .{}),
@@ -1602,7 +1603,7 @@ test "the manifest file: its rows, its role, nothing the kernel does not take" {
         if (eql(u8, path, "/onboard/register")) {
             try testing.expectEqualStrings("onboard.register", handler);
             try testing.expectEqualStrings("user", Value.str(r.get("role")).?);
-            try testing.expectEqualStrings("onboard.registrable", Value.str(r.get("recheck")).?);
+            try testing.expect(r.get("recheck") == null);
             try testing.expectEqualStrings("onboard.registrable", Value.str(r.get("checks").?.array[0]).?);
             seen += 1;
         }
@@ -1615,7 +1616,7 @@ test "the manifest file: its rows, its role, nothing the kernel does not take" {
             try testing.expectEqualStrings("onboard.imported", handler);
             try testing.expectEqualStrings(CERTIFIER_ROLE, Value.str(r.get("role")).?);
             try testing.expectEqualStrings("onboard.importable", Value.str(r.get("checks").?.array[0]).?);
-            try testing.expectEqualStrings("onboard.importable", Value.str(r.get("recheck")).?);
+            try testing.expect(r.get("recheck") == null);
             seen += 1;
         }
         if (eql(u8, Value.str(r.get("kind")).?, "read")) {

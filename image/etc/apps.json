@@ -2,7 +2,7 @@
   "install": ["../zig-out/dist/onboard"],
   "routes": [
     { "kind": "request", "path": "/account/register", "role": "user",
-      "checks": ["onboard.registrable"], "recheck": "onboard.registrable", "handler": "onboard.register" },
+      "checks": ["onboard.registrable"], "handler": "onboard.register" },
     { "kind": "request", "path": "/account/profile", "role": "user",
       "checks": ["onboard.profilable"], "handler": "onboard.profile" },
     { "kind": "read", "path": "/manifest.json", "role": "anyone", "handler": "onboard.manifest" },
