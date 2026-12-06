@@ -7,13 +7,14 @@ import (
 
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/deliver"
 	"github.com/shruggr/skein/gohost/pool"
 )
 
-// follower: one instance's queue of issues (the pattern of gohost/deliver and skein-messagebox's live
-// followers). Its marker is read and written by its own loop only.
+// pageSize: issues read per `events` call.
+const pageSize = 128
+
+// follower: one instance's queue of issues (the pattern of skein-messagebox's live followers). Its
+// marker is read and written by its own loop only.
 type follower struct {
 	handle string
 	marker any  // the place of the last issue done ({s, i, thread}); nil: from the first
@@ -36,7 +37,7 @@ func (s *Service) Notices(handle string, ns []pool.Notice) {
 		case "failed":
 			failed = true
 		case "emit":
-			if e, err := chain.DecodeEmit(n.V); err == nil && e.Address == IssueFact {
+			if e, err := pool.DecodeEmit(n.V); err == nil && e.Address == IssueFact {
 				issue = true
 			}
 		}
@@ -202,7 +203,7 @@ func (s *Service) drain(f *follower) (outcome, error) {
 		if s.ctx.Err() != nil {
 			return transient, nil
 		}
-		q := map[string]any{"name": IssueFact, "limit": deliver.DefaultPage}
+		q := map[string]any{"name": IssueFact, "limit": pageSize}
 		if f.marker != nil {
 			q["after"] = f.marker
 		}
@@ -218,7 +219,7 @@ func (s *Service) drain(f *follower) (outcome, error) {
 				return out, nil
 			}
 		}
-		if len(rows) < deliver.DefaultPage {
+		if len(rows) < pageSize {
 			return caughtUp, nil
 		}
 	}

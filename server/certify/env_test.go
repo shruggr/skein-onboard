@@ -1,6 +1,6 @@
 package certify
 
-// The test environment: an in-process gohost host (node-less) with the onboard app over this
+// The test environment: an in-process gohost host with the onboard app over this
 // repository's zig-out/dist/onboard (after `zig build dist`), its image's root rows, the certifier's
 // grant (or none), the service beside the front on one httptest server; the Node clients
 // (testdata/register.mjs) at the instance's own host name.

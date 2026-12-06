@@ -8,6 +8,8 @@ github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f h1:JjxwchlO
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f/go.mod h1:tMDTce/yLLN/SK8gMOxQfnyeMeCg8KGzp0D1cbECEeo=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
+github.com/bitcoin-sv/bdk/module/gobdk v1.4.0 h1:NwABnY142sn8c8k9mXMVuzQ4/cMtfO/MIBNTOG/8G7E=
+github.com/bitcoin-sv/bdk/module/gobdk v1.4.0/go.mod h1:4+9yqcRvP0pKh5YqyPrq56SaRIdpLd9aE2wrj6AnG9E=
 github.com/bsv-blockchain/go-chaintracks v1.4.2 h1:xzpeRD3A9hlQ1dHRQBRSaovDPL5RF819ItBCojbL+q8=
 github.com/bsv-blockchain/go-chaintracks v1.4.2/go.mod h1:Qh7HaOhODf6N5/Q1kPdZW2jRRX8SpVZrG8vtEytCs5M=
 github.com/bsv-blockchain/go-sdk v1.7.10 h1:UJErl9RX4DAA5rWDh3Dikmtv6iYTylzWuCF+w0mKjxk=
