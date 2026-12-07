@@ -3,8 +3,10 @@
 The host's **BRC-169 server**, a [skein](https://github.com/shruggr/skein) app (skein `next`,
 event-first): it registers handles (`name@domain` → an identity key), keeps each holder's signed
 profile, and answers resolve, search and the manifest. Its storage is facts and nothing else; there is
-no head. Version **0.8.0**. The instance issues each handle's BRC-52 certificate itself: its own identity
-key is the certifier (no host-side certifier, no role, no grant).
+no head. Version **0.8.0**. The instance issues each handle's BRC-52 certificate itself, in the
+registration's own handler: its own identity key is the certifier (no host-side certifier, no role, no
+grant). The only thing it asks of the host is key work, through the signer app (skein-signer), each
+operation a signing thread the handler awaits.
 
 ## Rows
 
@@ -18,6 +20,12 @@ key is the certifier (no host-side certifier, no role, no grant).
 
 `image/` puts the public paths at the instance's root: `POST /account/register`, `POST /account/profile`,
 `GET /manifest.json`, `GET /.well-known/metanet-handles/resolve`, `GET /.well-known/metanet-handles/search`.
+It installs the signer app beside onboard and carries the kernel row the signing threads' answers come in
+at, `POST /kernel/sign` (role `user`, handler `kernel.sign`): an image that installs onboard needs both.
+
+`etc/app.json` names the key work onboard may ask the signer app for, by purpose (level and protocol; the
+other party is not part of it): `calls: {"signer": ["2/certificate signature", "2/certificate field
+encryption"]}`. Root approves them at install.
 Per-deployment settings are `config.onboard` in
 `etc/app.json`: `domain`, `origin`, `messagebox`, `name`, `note`, `icon`, `ordfs`.
 
@@ -33,7 +41,8 @@ Per-deployment settings are `config.onboard` in
 | `onboard/certificate/<h>` | issue | `{handle, domain, subject, messagebox, serialNumber, binding: CID, certificate, holder: {certificate, keyringForSubject}, at, request}` |
 | `onboard/profile/<h>` | profile written | `{handle, subject, profile: bytes, signature: bytes, at, request}` |
 
-The serial number is base64 of the SHA-256 digest the registration request record's CID names.
+The serial number, the two field keys and their IVs are drawn from the kernel's randomness in the
+registration's first step (repeatable from the log) and kept in the thread's state across its awaits.
 
 ## Registering
 
@@ -44,19 +53,30 @@ anyone, over `register <username>@<domain>`. `registrable` refuses, with nothing
 `ERR_INVALID_REGISTRATION`, 403 `ERR_IDENTITY_MISMATCH`, 401 `ERR_REGISTRATION_SIGNATURE`, 409
 `ERR_HANDLE_RESERVED` (`id`, `host`), 409 `ERR_KEY_HAS_HANDLE`, 409 `ERR_HANDLE_TAKEN`, 503
 `ERR_NO_MESSAGEBOX`. The commit lands only if the instance's head is still the one the check read, so of
-two registrations of one name racing, the second is checked again and refused. The step issues the
-certificate as the instance — the resolver's copy (fields base64 of the plaintext) and the holder's (fields
-encrypted, each field key encrypted for the subject: `keyringForSubject`), each the JSON shape `{type,
-serialNumber, subject, certifier, revocationOutpoint, fields: {handle, domain}, signature}` (keys hex;
-`revocationOutpoint` the disabled `00…00.0`; `certifier` the instance's identity key) — then emits the
-binding, the key's fact (first time) and `onboard/certificate/<h>`, and answers `{handle, domain,
-identityKey, messagebox, certificate: <the holder's copy>, keyringForSubject}`. A key registering its own
-handle again gets a new certificate (a new serial, the handle's messagebox kept).
+two registrations of one name racing, the second is checked again and refused.
 
-NOT BUILT YET (held, 2026-12-07): the issuing itself (`issue` in `src/main.zig`) waits on the owner's
-decision of how an app reaches the key operations (signer calls: createSignature for each copy, encrypt of
-each field key for the subject). Until then a registration that passes its check fails in its step, before
-anything is written.
+The handler issues the certificate as the instance, in two copies: the resolver's (fields base64 of the
+plaintext) and the holder's (fields encrypted in the app with their field keys, AES-256-GCM; each field key
+encrypted for the subject: `keyringForSubject`), each the JSON shape `{type, serialNumber, subject,
+certifier, revocationOutpoint, fields: {handle, domain}, signature}` (keys hex; `revocationOutpoint` the
+disabled `00…00.0`; `certifier` the instance's identity key, `self.identity`). The bytes are bsvz's BRC-52
+code (`chain.bsvz.auth.certificates`).
+
+- First step: decided again, the draw made, the four key operations launched through the signer app
+  (createSignature of each copy under `[2, "certificate signature"]`, counterparty anyone; encrypt of each
+  field key under `[2, "certificate field encryption"]`, key ID the field name, counterparty the
+  registrant), the binding and the key's fact (first time) stated, the draw kept, and the first operation
+  awaited.
+- Each later step is resumed by one operation's end. A signature is checked with `secp.verifyAnyoneKey`
+  against `self.identity` before it is kept; an encrypted field key is the host's answer (encrypted for the
+  registrant, it cannot be checked here). A failed operation, or a signature that does not verify, fails
+  the registration: no certificate is stated.
+- The last step checks both signatures again, states `onboard/certificate/<h>` and answers `{handle,
+  domain, identityKey, messagebox, certificate: <the holder's copy>, keyringForSubject}`.
+
+A key registering its own handle again gets a new certificate (a new serial, the handle's messagebox kept).
+If a registration fails after its first step, the binding stands with no certificate (resolve answers 503
+`unavailable`) until the key registers again.
 
 ## Reading
 
@@ -69,8 +89,9 @@ anything is written.
 
 ## Building
 
-Zig 0.16.0 (mise). The SDK is the local `../wt-skein-sdk-next` worktree (a path dependency while skein
-`next` is local).
+Zig 0.16.0 (mise). The SDK is the local `../wt-skein-sdk-onekey` worktree (a path dependency while skein
+`next` is local; it pins bsvz main with the certificate code). The image installs the signer app from the
+sibling `../wt-skein-signer-next` tree, as the Open Exchange images do.
 
 ```
 zig build test   # natively
