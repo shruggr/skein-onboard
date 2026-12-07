@@ -130,8 +130,8 @@ func (s *Service) PublicKey() *ec.PublicKey {
 }
 
 // Start: the service over h, signing with key (KeyFromHome(home), after host.Start), and the start
-// scan: every instance holding the onboard app gets its follower, woken, so an issue left from before
-// a restart is certified with no new notice.
+// scan: every instance the host runs holding the onboard app gets its follower, woken, so an issue left
+// from before a restart is certified with no new notice (one the host starts later: NoticeStarted).
 func (s *Service) Start(h *host.Host, key *ec.PrivateKey) error {
 	if h == nil {
 		return errors.New("certify: no host")
@@ -140,10 +140,6 @@ func (s *Service) Start(h *host.Host, key *ec.PrivateKey) error {
 		return errors.New("certify: no certifier key (KeyFromHome)")
 	}
 	w, err := wallet.NewCompletedProtoWallet(key)
-	if err != nil {
-		return err
-	}
-	ins, err := h.Maker().List()
 	if err != nil {
 		return err
 	}
@@ -157,7 +153,7 @@ func (s *Service) Start(h *host.Host, key *ec.PrivateKey) error {
 	}
 	s.w, s.pub = w, key.PubKey()
 	s.h = h
-	for _, in := range ins {
+	for _, in := range h.Instances() {
 		for _, a := range in.Apps {
 			if a == App {
 				s.wakeLocked(s.followerLocked(in.Handle))

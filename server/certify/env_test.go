@@ -188,9 +188,14 @@ func newEnv(t *testing.T, o opts) *env {
 		t.Fatal(err)
 	}
 	v.key = key
-	if _, ok, err := h.Maker().Get(handle); err != nil {
+	// the program's own logic: its instance started when made, else made (it runs)
+	if made, err := h.Maker().Made(handle); err != nil {
 		t.Fatal(err)
-	} else if !ok {
+	} else if made {
+		if err := h.StartInstance(context.Background(), handle); err != nil {
+			t.Fatal(err)
+		}
+	} else {
 		grant := hex.EncodeToString(key.PubKey().Compressed())
 		if o.noGrant {
 			grant = ""

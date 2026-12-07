@@ -7,6 +7,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/pool"
 )
 
@@ -27,13 +28,16 @@ type follower struct {
 }
 
 // Notices: the service's part of the host's one notice sink (host.Config.Notices). A wake-up only:
-// an `emit` of onboard/issue wakes that instance's follower (made on the first); a `failed` notice
-// wakes the follower of that handle, if any (the kernel may have dropped emits of saves that did
-// commit). Never blocks, never calls the pool.
+// an `emit` of onboard/issue wakes that instance's follower (made on the first), as does the host's
+// start of an instance holding the onboard app (host.NoticeStarted: an issue left from before is
+// certified); a `failed` notice wakes the follower of that handle, if any (the kernel may have dropped
+// emits of saves that did commit). Never blocks, never calls the pool.
 func (s *Service) Notices(handle string, ns []pool.Notice) {
 	issue, failed := false, false
 	for _, n := range ns {
 		switch n.Op {
+		case host.NoticeStarted:
+			issue = issue || s.holdsApp(handle)
 		case "failed":
 			failed = true
 		case "emit":
@@ -57,6 +61,26 @@ func (s *Service) Notices(handle string, ns []pool.Notice) {
 	if f := s.followers[handle]; f != nil {
 		s.wakeLocked(f)
 	}
+}
+
+// holdsApp: whether the host runs handle with the onboard app (host.Host.Instances; not the pool).
+func (s *Service) holdsApp(handle string) bool {
+	s.mu.Lock()
+	h := s.h
+	s.mu.Unlock()
+	if h == nil {
+		return false
+	}
+	for _, in := range h.Instances() {
+		if in.Handle == handle {
+			for _, a := range in.Apps {
+				if a == App {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // followerLocked: the follower of handle, made if none. Under s.mu.
