@@ -108,7 +108,7 @@ zig build dist   # zig-out/dist/onboard: the folder image/etc/apps.json installs
 ```
 
 An instance is made through a running `skein run`'s host instance (skein design section 8): the run names the
-image (`skein run -home <home> -image onboard=<this folder>/image`), a wallet claims the host instance
+image (`skein run -home <home> -network <main|test|regtest> -image onboard=<this folder>/image`), a wallet claims the host instance
 (`1sat authfetch POST http://host.localhost:<port>/kernel/claim --body-hex a0`: its first claimant is root) and
 asks `1sat authfetch POST http://host.localhost:<port>/host/create --body '{"handle":"accounts","image":"onboard"}'`.
 The key that signed the create is root of the new instance.

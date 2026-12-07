@@ -178,7 +178,7 @@ func newEnv(t *testing.T, o opts) *env {
 	if o.notices != nil {
 		hook = o.notices(svc)
 	}
-	h, err := host.Start(context.Background(), host.Config{Home: home, Notices: hook, AnswerWait: o.answerWait, Log: log})
+	h, err := host.Start(context.Background(), host.Config{Home: home, Network: host.Regtest, Notices: hook, AnswerWait: o.answerWait, Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
