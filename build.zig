@@ -4,7 +4,7 @@
 //
 //   zig build        → zig-out/bin/onboard.wasm
 //   zig build bin    the same, written to bin/onboard.wasm (the app tree's module; committed)
-//   zig build test   natively: the names, the decisions (register, certified, profile), the
+//   zig build test   natively: the names, the decisions (register, profile), the
 //                    facts, the answers (resolve, search, the manifest), the manifest file
 //   zig build dist   zig-out/dist/onboard/: the app as a host installs it (etc/app.json and the
 //                    committed bin/onboard.wasm, nothing else): the folder image/etc/apps.json names

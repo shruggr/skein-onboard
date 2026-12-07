@@ -1,48 +1,34 @@
 //! onboard: the host's BRC-169 server, a skein app (skein next, event-first). It registers handles
-//! (name@domain → an identity key), keeps each holder's signed profile, and answers resolve, search
-//! and the manifest from the event index. Its storage is facts and nothing else: no head.
+//! (name@domain → an identity key), issues each its BRC-52 certificate AS THE INSTANCE, keeps each
+//! holder's signed profile, and answers resolve, search and the manifest from the event index. Its
+//! storage is facts and nothing else: no head.
 //!
 //! The rows (etc/app.json; the image puts the public paths at its root, image/etc/apps.json):
 //!
 //!   POST /onboard/register   request, role user, check onboard.registrable → step register
 //!   POST /onboard/profile    request, role user, check onboard.profilable → step profile
-//!   POST /onboard/certified  request, role onboard.certifier (a `signed` request from the host's
-//!                            certifier), check onboard.certifiable → step certified
-//!   POST /onboard/imported   request, role onboard.certifier (a `signed` request from the host's
-//!                            import), check onboard.importable → step imported
 //!   GET  /onboard/resolve    read, anyone → resolve       (BRC-169 §5.2, §5.3)
 //!   GET  /onboard/search     read, anyone → search        (BRC-169 §5.6, by handle prefix)
-//!   GET  /onboard/manifest.json  read, anyone → manifest  (BRC-169 §5.1)
+//!   GET  /onboard/manifest.json  read, anyone → manifest  (BRC-169 §5.1: the instance's key)
 //!
 //! The facts (`<h>` a handle, a DNS label; `<hex>` an identity key in lower-case hex):
 //!
 //!   onboard/handle/<h>       one per issue: {handle, domain, subject, messagebox, serialNumber, at, request}
 //!   onboard/key/<hex>        the key's one handle, on its first registration: {handle, subject, at, request}
-//!   onboard/issue            one per issue, the certifier's queue: {handle, domain, subject, messagebox,
-//!                            serialNumber, binding: <the onboard/handle fact's CID>, at, request}
-//!   onboard/certificate/<h>  one per certified issue: {handle, domain, subject, serialNumber, issue,
-//!                            binding, certificate, holder: {certificate, keyringForSubject}, at, request};
-//!                            one per imported registration: the same less issue and holder
-//!   onboard/certified        one per certified issue: {handle, serialNumber, issue, place, at, request}
+//!   onboard/certificate/<h>  one per issue: {handle, domain, subject, messagebox, serialNumber, binding,
+//!                            certificate, holder: {certificate, keyringForSubject}, at, request}
 //!   onboard/profile/<h>      one per profile written: {handle, subject, profile, signature, at, request}
 //!
 //! A registration: `registrable` refuses (nothing written) a malformed body, a key other than the
 //! caller's, a registration signature that does not verify, a reserved name, a key holding another
 //! handle, a handle another key holds — as the row's check; the commit lands only if the instance's
 //! head is still the one the check read, so of two racing registrations of a name the second is
-//! checked again and refused. Its
-//! step emits the binding, the key's fact (first time), the issue, and waits on
-//! `onboard/certificate/<h>`. The host's certifier (a service outside the instance) reads the issue,
-//! issues the BRC-52 certificate (both copies) and hands it in as a `signed` request to
-//! /onboard/certified; that step emits the certificate fact, which resumes the waiting registration:
-//! its answer is the holder's copy, the request's answer. The serial number is base64 of the SHA-256
-//! digest the registration request record's CID names: one per issue.
-//!
-//! An import (the host's own one-time command, a `signed` request from the certifier key) files a
-//! registration the host's certifier certified before this host existed: the binding, the key's fact and
-//! the certificate fact, the certificate exactly as it was issued (the host's import checked its
-//! signature with go-sdk; here its shape, its handle, this domain, and that its certifier is the key that
-//! signed the request). No issue and no certified fact: the certifier issues nothing for it.
+//! checked again and refused. Its step issues the certificate, both copies, AS THE INSTANCE (the
+//! certifier is the instance's identity key, `self.identity`), then emits the binding, the key's fact
+//! (first time) and the certificate fact, and answers the holder's copy. NOT BUILT YET (held,
+//! 2026-12-07: how an app reaches the key operations is the owner's decision): until then the step
+//! fails before it writes anything (`issue`). The serial number is base64 of the SHA-256 digest the
+//! registration request record's CID names: one per issue.
 const std = @import("std");
 const cbor = @import("cbor");
 const cid = cbor.cidm;
@@ -61,15 +47,8 @@ pub const NAME = "onboard";
 
 pub const HANDLE_FACT = "onboard/handle/";
 pub const KEY_FACT = "onboard/key/";
-pub const ISSUE_FACT = "onboard/issue";
 pub const CERTIFICATE_FACT = "onboard/certificate/";
-pub const CERTIFIED_FACT = "onboard/certified";
 pub const PROFILE_FACT = "onboard/profile/";
-
-/// The role the host's certifier key holds (granted in the image's etc/config.json, or by root).
-pub const CERTIFIER_ROLE = "onboard.certifier";
-/// The kernel's grants head (read only).
-pub const GRANTS_HEAD = "grants";
 
 /// BRC-169 §4.5: base64(SHA-256("metanet-handles handle certificate v1")).
 pub const HANDLE_TYPE = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
@@ -99,19 +78,15 @@ pub fn main() u8 {
 
 fn run(a: Allocator) !void {
     const in = try sk.input(a);
-    const f = route(in) orelse return sk.report("onboard runs register, profile, certified, imported as request steps; registrable, profilable, certifiable, importable as checks; resolve, search, manifest as read rows");
+    const f = route(in) orelse return sk.report("onboard runs register, profile as request steps; registrable, profilable as checks; resolve, search, manifest as read rows");
     switch (f) {
-        .register => return register(a, in),
+        .register => return sk.answer(a, try register(a, in)),
         .profile => return sk.answer(a, try profileStep(a, in)),
-        .certified => return sk.answer(a, try certifiedStep(a, in)),
-        .imported => return sk.answer(a, try importedStep(a, in)),
         .registrable => return sk.answer(a, try registrable(a, try callArg(a, in))),
         .profilable => return sk.answer(a, try profilable(a, try callArg(a, in))),
-        .certifiable => return sk.answer(a, try certifiable(a, try callArg(a, in))),
-        .importable => return sk.answer(a, try importable(a, try callArg(a, in))),
         .resolve => return sk.answer(a, try resolve(a, try callArg(a, in))),
         .search => return sk.answer(a, try search(a, try callArg(a, in))),
-        .manifest => return sk.answer(a, try manifest(a)),
+        .manifest => return sk.answer(a, try manifest(a, in)),
     }
 }
 
@@ -119,7 +94,7 @@ fn callArg(a: Allocator, in: Value) !Value {
     return cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch sk.report("the argument is not dag-cbor");
 }
 
-pub const Fn = enum { register, profile, certified, imported, registrable, profilable, certifiable, importable, resolve, search, manifest };
+pub const Fn = enum { register, profile, registrable, profilable, resolve, search, manifest };
 
 /// Which function an input is, and only the way the kernel runs it. Null: anything else.
 pub fn route(in: Value) ?Fn {
@@ -127,13 +102,13 @@ pub fn route(in: Value) ?Fn {
     if (eql(u8, kind, "step")) {
         const args = in.get("args") orelse return null;
         const f = Value.str(args.get("fn")) orelse return null;
-        inline for (.{ Fn.register, Fn.profile, Fn.certified, Fn.imported }) |x| if (eql(u8, f, @tagName(x))) return x;
+        inline for (.{ Fn.register, Fn.profile }) |x| if (eql(u8, f, @tagName(x))) return x;
         return null;
     }
     if (eql(u8, kind, "call")) {
         const f = Value.str(in.get("fn")) orelse return null;
         if (check.isCheck(in)) {
-            inline for (.{ Fn.registrable, Fn.profilable, Fn.certifiable, Fn.importable }) |x| if (eql(u8, f, @tagName(x))) return x;
+            inline for (.{ Fn.registrable, Fn.profilable }) |x| if (eql(u8, f, @tagName(x))) return x;
             return null;
         }
         if (flag(in, "read")) {
@@ -307,14 +282,6 @@ pub fn jsonAnswer(a: Allocator, status: u16, v: Value) !Value {
     return m.value();
 }
 
-fn cborAnswer(a: Allocator, status: u16, v: Value) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("status", cbor.int(status));
-    try m.put("type", cbor.string("application/cbor"));
-    try m.put("body", .{ .bytes = try cbor.encode(a, v) });
-    return m.value();
-}
-
 /// `{error}` with a status (the manifest's 503, as before).
 fn plainError(a: Allocator, status: u16, message: []const u8) !Value {
     var m = cbor.MapBuilder.init(a);
@@ -354,17 +321,6 @@ fn principalOf(arg: Value) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------- the request's body
-
-/// The media type of the request's `content-type` header, parameters dropped.
-pub fn contentType(x: Value) []const u8 {
-    const hs = x.get("headers") orelse return "";
-    if (hs != .map) return "";
-    for (hs.map) |e| if (std.ascii.eqlIgnoreCase(e.key, "content-type")) {
-        const ct = Value.str(e.value) orelse return "";
-        return std.mem.trim(u8, ct[0 .. std.mem.indexOfScalar(u8, ct, ';') orelse ct.len], " ");
-    };
-    return "";
-}
 
 fn isPost(x: Value) bool {
     return eql(u8, Value.str(x.get("method")) orelse "", "POST");
@@ -474,39 +430,18 @@ pub fn keyFact(a: Allocator, reg: Registration, when: i128, request: []const u8)
     return m.value();
 }
 
-pub fn issueFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, binding: []const u8, when: i128, request: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string(ISSUE_FACT));
-    try m.put("handle", cbor.string(reg.username));
-    try m.put("domain", cbor.string(domain));
-    try m.put("subject", .{ .bytes = reg.key });
-    try m.put("messagebox", cbor.string(messagebox));
-    try m.put("serialNumber", cbor.string(serial));
-    try m.put("binding", cbor.cidv(binding));
-    try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
-    return m.value();
-}
-
 /// The messagebox an issue is certified with: a held handle keeps its own; a new one the configured.
 pub fn messageboxFor(cfg: Config, bind_rec: ?Value) ?[]const u8 {
     if (bind_rec) |b| if (Value.str(b.get("messagebox"))) |m| return m;
     return cfg.messagebox;
 }
 
-/// `register`: the request's step. First: the facts, then wait on the certificate. Resumed by a
-/// certificate fact: this registration's → the holder's copy, the answer; another's → wait again.
-fn register(a: Allocator, in: Value) !void {
+/// `register`: the request's step. Decided again (as the check decided it at this same head); then
+/// the certificate is issued, both copies (`issue`), and the binding, the key's fact (first time) and
+/// the certificate fact are emitted. The answer is the holder's copy.
+fn register(a: Allocator, in: Value) !Value {
     const args = in.get("args") orelse return sk.report("no args");
     const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
-    if (in.get("event")) |ev| {
-        const c = try sk.get(a, Value.cidOf(ev.get("event")) orelse return sk.report("the event names no record"));
-        const bnd = try sk.get(a, Value.cidOf(c.get("binding")) orelse return sk.report("the certificate fact names no binding"));
-        switch (resumed(c, bnd, request)) {
-            .wait => return sk.awaitName(Value.str(ev.get("box")) orelse return sk.report("the event names no name")),
-            .answer => return sk.answer(a, try registeredAnswer(a, c)),
-        }
-    }
     const cfg = try config(a);
     const caller = Value.bytesOf(args.get("caller"));
     const r = try usernameOf(a, args);
@@ -515,24 +450,48 @@ fn register(a: Allocator, in: Value) !void {
     const reg = switch (try registration(a, args, caller, cfg, key_rec, bind_rec)) {
         .ok => |x| x,
         // Cannot be after the check at this same head; answered as the check would refuse it.
-        .refused => |x| return sk.answer(a, try errorAnswer(a, x)),
+        .refused => |x| return errorAnswer(a, x),
     };
     const serial = try serialOf(a, request);
     const mb = messageboxFor(cfg, bind_rec) orelse "";
+    const issued = try issue(a, in, reg, cfg.domain, serial);
     const when = at(in);
     const binding = try sk.emitEvent(a, try handleFact(a, reg, cfg.domain, mb, serial, when, request));
     if (key_rec == null) _ = try sk.emitEvent(a, try keyFact(a, reg, when, request));
-    _ = try sk.emitEvent(a, try issueFact(a, reg, cfg.domain, mb, serial, binding, when, request));
-    try sk.awaitName(try certificateName(a, reg.username));
+    const fact = try certificateFact(a, reg, cfg.domain, mb, serial, binding, issued, when, request);
+    _ = try sk.emitEvent(a, fact);
+    return registeredAnswer(a, fact);
 }
 
-pub const Resumed = enum { wait, answer };
+/// A registration's certificate: the resolver's copy (fields base64 of the plaintext) and the holder's
+/// `{certificate, keyringForSubject}` (fields encrypted, the field keys encrypted for the subject),
+/// both as a BRC-169 resolution carries a certificate: `{type, serialNumber, subject, certifier,
+/// revocationOutpoint, fields, signature}`, the keys and the signature hex.
+pub const Issued = struct { certificate: Value, holder: Value };
 
-/// A certificate fact `c` (its binding `bnd`) for the registration `request`: its own, or another's.
-pub fn resumed(c: Value, bnd: Value, request: []const u8) Resumed {
-    _ = c;
-    const r = Value.cidOf(bnd.get("request")) orelse return .wait;
-    return if (eql(u8, r, request)) .answer else .wait;
+/// The certificate of `reg`@`domain`, serial `serial`, issued as the instance. NOT BUILT YET (held,
+/// 2026-12-07): the four key operations it needs (createSignature for each copy, encrypt of each
+/// field key for the subject) wait on the owner's decision of how an app reaches them. Until then it
+/// fails, before the step writes anything.
+fn issue(a: Allocator, in: Value, reg: Registration, domain: []const u8, serial: []const u8) !Issued {
+    _ = .{ a, in, reg, domain, serial };
+    return sk.report("register: issuing the handle's certificate is not built yet (held: how the app reaches the key operations)");
+}
+
+pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, binding: []const u8, issued: Issued, when: i128, request: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", cbor.string(try certificateName(a, reg.username)));
+    try m.put("handle", cbor.string(reg.username));
+    try m.put("domain", cbor.string(domain));
+    try m.put("subject", .{ .bytes = reg.key });
+    try m.put("messagebox", cbor.string(messagebox));
+    try m.put("serialNumber", cbor.string(serial));
+    try m.put("binding", cbor.cidv(binding));
+    try m.put("certificate", issued.certificate);
+    try m.put("holder", issued.holder);
+    try m.put("at", cbor.int(when));
+    try m.put("request", cbor.cidv(request));
+    return m.value();
 }
 
 /// The registration's answer (the page's contract): the holder's copy and its keyring.
@@ -545,276 +504,6 @@ pub fn registeredAnswer(a: Allocator, c: Value) !Value {
     try m.put("messagebox", c.get("messagebox"));
     try m.put("certificate", holder.get("certificate"));
     try m.put("keyringForSubject", holder.get("keyringForSubject"));
-    return jsonAnswer(a, 200, m.value());
-}
-
-// ---------------------------------------------------------------- certified (the host's certifier)
-
-/// The certified request's body (dag-cbor): {issue: <the onboard/issue fact's CID>, place: <its place,
-/// as the certifier read it>, certificate: <the resolver's copy>, holder: {certificate: <the holder's
-/// copy>, keyringForSubject}}.
-pub const Certified = struct { issue: []const u8, place: Value, certificate: Value, holder: Value };
-
-fn certifiedBody(a: Allocator, x: Value) ?Certified {
-    if (!std.ascii.eqlIgnoreCase(contentType(x), "application/cbor")) return null;
-    const v = cbor.decode(a, Value.bytesOf(x.get("body")) orelse "") catch return null;
-    if (v != .map) return null;
-    const issue = Value.cidOf(v.get("issue")) orelse return null;
-    const place = v.get("place") orelse return null;
-    if (!isPlace(place)) return null;
-    const c = v.get("certificate") orelse return null;
-    const h = v.get("holder") orelse return null;
-    if (c != .map or h != .map) return null;
-    return .{ .issue = issue, .place = place, .certificate = c, .holder = h };
-}
-
-fn isPlace(p: Value) bool {
-    if (p != .map) return false;
-    return Value.intOf(p.get("s")) != null and Value.intOf(p.get("i")) != null and Value.cidOf(p.get("thread")) != null;
-}
-
-/// Whether `rec` is an onboard/issue fact record.
-pub fn isIssue(rec: ?Value) bool {
-    const r = rec orelse return false;
-    if (r != .map) return false;
-    return eql(u8, Value.str(r.get("kind")) orelse "", "event") and eql(u8, Value.str(r.get("app")) orelse "", NAME) and
-        eql(u8, Value.str(r.get("event")) orelse "", ISSUE_FACT);
-}
-
-/// Exactly these keys, each text.
-fn textKeys(m: ?Value, keys: []const []const u8) bool {
-    const v = m orelse return false;
-    if (v != .map or v.map.len != keys.len) return false;
-    for (keys) |k| if (Value.str(v.get(k)) == null) return false;
-    return true;
-}
-
-const FIELD_NAMES = [_][]const u8{ "domain", "handle" };
-
-/// A copy of the certificate against its issue, or why not: type, serial, subject, certifier (the
-/// signed request's sender), the disabled revocation outpoint, a hex signature, the two fields
-/// (the resolver's copy: base64 of the plaintext).
-pub fn copyProblem(a: Allocator, c: Value, iss: Value, certifier: []const u8, plaintext: bool) !?[]const u8 {
-    if (c != .map) return "not a map";
-    const text = struct {
-        fn of(v: Value, k: []const u8) []const u8 {
-            return Value.str(v.get(k)) orelse "";
-        }
-    }.of;
-    if (!eql(u8, text(c, "type"), HANDLE_TYPE)) return "type: not the handle certificate type";
-    if (!eql(u8, text(c, "serialNumber"), Value.str(iss.get("serialNumber")) orelse "")) return "serialNumber: not the issue's";
-    if (!eql(u8, text(c, "subject"), try sk.hex(a, Value.bytesOf(iss.get("subject")) orelse ""))) return "subject: not the issue's";
-    if (!eql(u8, text(c, "certifier"), try sk.hex(a, certifier))) return "certifier: not the sender's key";
-    if (!eql(u8, text(c, "revocationOutpoint"), NO_REVOCATION)) return "revocationOutpoint: not the disabled outpoint";
-    if (!isHex(text(c, "signature"))) return "signature: not hex";
-    const fields = c.get("fields");
-    if (!textKeys(fields, &FIELD_NAMES)) return "fields: want exactly handle and domain, text";
-    if (plaintext) {
-        if (!eql(u8, Value.str(fields.?.get("handle")).?, try base64(a, Value.str(iss.get("handle")) orelse ""))) return "fields.handle: not base64 of the issue's handle";
-        if (!eql(u8, Value.str(fields.?.get("domain")).?, try base64(a, Value.str(iss.get("domain")) orelse ""))) return "fields.domain: not base64 of the issue's domain";
-    }
-    for ([_][]const u8{ "type", "serialNumber", "subject", "certifier", "revocationOutpoint", "fields", "signature" }) |k| if (c.get(k) == null) return "a field is missing";
-    if (c.map.len != 7) return "a field that is not a certificate's";
-    return null;
-}
-
-/// The certified request as `certifiable` decides it (pure): the body, the issue record it names,
-/// the latest certificate of that handle.
-pub const CertDecision = union(enum) { ok: Certified, refused: Refuse };
-
-pub fn certifiedDecision(a: Allocator, x: Value, principal: ?[]const u8, iss_rec: ?Value, latest_cert: ?Value) !CertDecision {
-    if (!isPost(x)) return .{ .refused = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST the certificate" } };
-    const sender = principal orelse return .{ .refused = .{ .status = 401, .code = "ERR_UNSIGNED", .reason = "a certificate comes signed by the certifier" } };
-    const body = certifiedBody(a, x) orelse return .{ .refused = .{ .status = 400, .code = "ERR_CERTIFIED_BODY", .reason = "want application/cbor {issue: <CID>, place: {s, i, thread}, certificate, holder: {certificate, keyringForSubject}}" } };
-    if (!isIssue(iss_rec)) return .{ .refused = .{ .status = 400, .code = "ERR_NO_ISSUE", .reason = "issue: not an onboard/issue fact" } };
-    const iss = iss_rec.?;
-    if (try copyProblem(a, body.certificate, iss, sender, true)) |why| return .{ .refused = .{ .status = 400, .code = "ERR_CERTIFICATE", .reason = try std.fmt.allocPrint(a, "certificate: {s}", .{why}) } };
-    if (try copyProblem(a, body.holder.get("certificate") orelse .null, iss, sender, false)) |why| return .{ .refused = .{ .status = 400, .code = "ERR_CERTIFICATE", .reason = try std.fmt.allocPrint(a, "holder.certificate: {s}", .{why}) } };
-    if (!textKeys(body.holder.get("keyringForSubject"), &FIELD_NAMES) or body.holder.map.len != 2)
-        return .{ .refused = .{ .status = 400, .code = "ERR_CERTIFICATE", .reason = "holder: want {certificate, keyringForSubject: {handle, domain}}" } };
-    if (latest_cert) |lc| if (eql(u8, Value.str(lc.get("serialNumber")) orelse "", Value.str(iss.get("serialNumber")) orelse ""))
-        return .{ .refused = .{ .status = 409, .code = "ERR_CERTIFIED", .reason = "this issue is certified already" } };
-    return .{ .ok = body };
-}
-
-fn decideCertified(a: Allocator, x: Value, principal: ?[]const u8) !CertDecision {
-    var iss: ?Value = null;
-    var lc: ?Value = null;
-    if (certifiedBody(a, x)) |b| {
-        iss = try sk.getOpt(a, b.issue);
-        if (isIssue(iss)) lc = try latest(a, try certificateName(a, Value.str(iss.?.get("handle")) orelse ""));
-    }
-    return certifiedDecision(a, x, principal, iss, lc);
-}
-
-fn certifiable(a: Allocator, arg: Value) !Value {
-    return switch (try decideCertified(a, arg, principalOf(arg))) {
-        .ok => check.pass(a, .{}),
-        .refused => |r| rejectOf(a, r),
-    };
-}
-
-pub fn certificateFact(a: Allocator, iss: Value, b: Certified, when: i128, request: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string(try certificateName(a, Value.str(iss.get("handle")) orelse "")));
-    for ([_][]const u8{ "handle", "domain", "subject", "messagebox", "serialNumber" }) |k| try m.put(k, iss.get(k));
-    try m.put("issue", cbor.cidv(b.issue));
-    try m.put("binding", iss.get("binding"));
-    try m.put("certificate", b.certificate);
-    try m.put("holder", b.holder);
-    try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
-    return m.value();
-}
-
-pub fn certifiedFact(a: Allocator, iss: Value, b: Certified, when: i128, request: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string(CERTIFIED_FACT));
-    try m.put("handle", iss.get("handle"));
-    try m.put("serialNumber", iss.get("serialNumber"));
-    try m.put("issue", cbor.cidv(b.issue));
-    try m.put("place", b.place);
-    try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
-    return m.value();
-}
-
-fn certifiedStep(a: Allocator, in: Value) !Value {
-    const args = in.get("args") orelse return sk.report("no args");
-    const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
-    const b = switch (try decideCertified(a, args, Value.bytesOf(args.get("caller")))) {
-        .ok => |x| x,
-        .refused => |r| return errorAnswer(a, r),
-    };
-    const iss = try sk.get(a, b.issue);
-    const when = at(in);
-    _ = try sk.emitEvent(a, try certificateFact(a, iss, b, when, request));
-    _ = try sk.emitEvent(a, try certifiedFact(a, iss, b, when, request));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("certified", iss.get("serialNumber"));
-    return cborAnswer(a, 200, m.value());
-}
-
-// ---------------------------------------------------------------- imported (the host's import)
-
-/// The imported request's body (dag-cbor), as a BRC-169 resolution carries the three: {handle,
-/// identityKey: <hex>, certificate: <the resolver's copy, as the certifier issued it>}.
-pub const Imported = struct { handle: []const u8, key: []const u8, certificate: Value };
-
-fn importedBody(a: Allocator, x: Value) ?Imported {
-    if (!std.ascii.eqlIgnoreCase(contentType(x), "application/cbor")) return null;
-    const v = cbor.decode(a, Value.bytesOf(x.get("body")) orelse "") catch return null;
-    if (v != .map or v.map.len != 3) return null;
-    const handle = Value.str(v.get("handle")) orelse return null;
-    const key = Value.str(v.get("identityKey")) orelse return null;
-    const c = v.get("certificate") orelse return null;
-    if (c != .map or !isLabel(handle) or !secp.isIdentity(key)) return null;
-    return .{ .handle = handle, .key = sk.unhex(a, key) orelse return null, .certificate = c };
-}
-
-/// Whether two certificate copies are the same issue's same signature (serial and signature equal).
-fn sameCertificate(x: ?Value, y: Value) bool {
-    const c = x orelse return false;
-    if (c != .map) return false;
-    const s1 = Value.str(c.get("serialNumber")) orelse return false;
-    const g1 = Value.str(c.get("signature")) orelse return false;
-    return eql(u8, s1, Value.str(y.get("serialNumber")) orelse "") and eql(u8, g1, Value.str(y.get("signature")) orelse "");
-}
-
-/// The imported request as `importable` decides it (pure), over the latest `onboard/key/<hex>`
-/// (`key_rec`), `onboard/handle/<h>` (`bind_rec`) and `onboard/certificate/<h>` (`cert_rec`) facts —
-/// the check's and the step's. The certificate's signature is NOT checked here (the
-/// host's import checked it with go-sdk before handing it in); its shape is, its fields name this handle
-/// and this domain, its subject is the identity key, and its certifier is the key that signed the
-/// request (which the row's role admits only when it holds onboard.certifier).
-pub const ImportDecision = union(enum) { ok: Imported, refused: Refuse };
-
-pub fn importDecision(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config, key_rec: ?Value, bind_rec: ?Value, cert_rec: ?Value) !ImportDecision {
-    if (!isPost(x)) return .{ .refused = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST the registration" } };
-    const sender = principal orelse return .{ .refused = .{ .status = 401, .code = "ERR_UNSIGNED", .reason = "an import comes signed by the certifier" } };
-    const b = importedBody(a, x) orelse return .{ .refused = .{ .status = 400, .code = "ERR_IMPORT_BODY", .reason = "want application/cbor {handle: <a host name label>, identityKey: <hex>, certificate}" } };
-    if (isReserved(b.handle)) return .{ .refused = .{ .status = 409, .code = "ERR_HANDLE_RESERVED", .reason = try std.fmt.allocPrint(a, "username {s} is reserved", .{b.handle}) } };
-    const serial = Value.str(b.certificate.get("serialNumber")) orelse "";
-    if (serial.len == 0) return .{ .refused = .{ .status = 400, .code = "ERR_CERTIFICATE", .reason = "certificate: serialNumber: want text" } };
-    // The certificate against what it must name: copyProblem over an issue-shaped map.
-    var want = cbor.MapBuilder.init(a);
-    try want.put("serialNumber", cbor.string(serial));
-    try want.put("subject", .{ .bytes = b.key });
-    try want.put("handle", cbor.string(b.handle));
-    try want.put("domain", cbor.string(cfg.domain));
-    if (try copyProblem(a, b.certificate, want.value(), sender, true)) |why|
-        return .{ .refused = .{ .status = 400, .code = "ERR_CERTIFICATE", .reason = try std.fmt.allocPrint(a, "certificate: {s}", .{why}) } };
-    if (bind_rec) |bd| {
-        if (!eql(u8, Value.bytesOf(bd.get("subject")) orelse "", b.key))
-            return .{ .refused = .{ .status = 409, .code = "ERR_HANDLE_TAKEN", .reason = try std.fmt.allocPrint(a, "username {s} is taken", .{b.handle}) } };
-        if (cert_rec) |c| if (sameCertificate(c.get("certificate"), b.certificate))
-            return .{ .refused = .{ .status = 409, .code = "ERR_IMPORTED", .reason = try std.fmt.allocPrint(a, "{s} is imported already", .{b.handle}) } };
-        return .{ .refused = .{ .status = 409, .code = "ERR_REGISTERED", .reason = try std.fmt.allocPrint(a, "{s} is registered here with another certificate", .{b.handle}) } };
-    }
-    if (key_rec) |k| return .{ .refused = .{ .status = 409, .code = "ERR_KEY_HAS_HANDLE", .reason = try std.fmt.allocPrint(a, "already registered as {s}", .{Value.str(k.get("handle")) orelse "?"}) } };
-    if (cfg.messagebox == null)
-        return .{ .refused = .{ .status = 503, .code = "ERR_NO_MESSAGEBOX", .reason = "no messagebox here: config.onboard.messagebox is not set" } };
-    return .{ .ok = b };
-}
-
-/// The decision with its three latest reads.
-fn decideImport(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config) !ImportDecision {
-    var key_rec: ?Value = null;
-    var bind_rec: ?Value = null;
-    var cert_rec: ?Value = null;
-    if (importedBody(a, x)) |b| {
-        key_rec = try latest(a, try keyName(a, b.key));
-        bind_rec = try latest(a, try handleName(a, b.handle));
-        cert_rec = try latest(a, try certificateName(a, b.handle));
-    }
-    return importDecision(a, x, principal, cfg, key_rec, bind_rec, cert_rec);
-}
-
-/// `importable`: the imported row's check.
-fn importable(a: Allocator, arg: Value) !Value {
-    return switch (try decideImport(a, arg, principalOf(arg), try config(a))) {
-        .ok => check.pass(a, .{}),
-        .refused => |r| rejectOf(a, r),
-    };
-}
-
-/// An imported registration's certificate fact: a certified issue's, less `issue` and `holder` (there
-/// was no issue here, and the holder's copy is the holder's, given by the host that issued it).
-pub fn importedCertificateFact(a: Allocator, b: Imported, domain: []const u8, messagebox: []const u8, binding: []const u8, when: i128, request: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string(try certificateName(a, b.handle)));
-    try m.put("handle", cbor.string(b.handle));
-    try m.put("domain", cbor.string(domain));
-    try m.put("subject", .{ .bytes = b.key });
-    try m.put("messagebox", cbor.string(messagebox));
-    try m.put("serialNumber", b.certificate.get("serialNumber"));
-    try m.put("binding", cbor.cidv(binding));
-    try m.put("certificate", b.certificate);
-    try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
-    return m.value();
-}
-
-/// `imported`: the request's step — the binding, the key's fact, the certificate fact; no issue.
-fn importedStep(a: Allocator, in: Value) !Value {
-    const args = in.get("args") orelse return sk.report("no args");
-    const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
-    const cfg = try config(a);
-    const b = switch (try decideImport(a, args, Value.bytesOf(args.get("caller")), cfg)) {
-        .ok => |x| x,
-        .refused => |r| return errorAnswer(a, r),
-    };
-    const serial = Value.str(b.certificate.get("serialNumber")).?;
-    const mb = cfg.messagebox.?;
-    const when = at(in);
-    const reg: Registration = .{ .username = b.handle, .key = b.key, .signature = "" };
-    const binding = try sk.emitEvent(a, try handleFact(a, reg, cfg.domain, mb, serial, when, request));
-    _ = try sk.emitEvent(a, try keyFact(a, reg, when, request));
-    _ = try sk.emitEvent(a, try importedCertificateFact(a, b, cfg.domain, mb, binding, when, request));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("handle", cbor.string(b.handle));
-    try m.put("identityKey", cbor.string(try sk.hex(a, b.key)));
-    try m.put("imported", cbor.string(serial));
     return jsonAnswer(a, 200, m.value());
 }
 
@@ -1027,19 +716,17 @@ fn search(a: Allocator, arg: Value) !Value {
 
 // ---------------------------------------------------------------- the manifest
 
-/// The one holder of the certifier role in a grants record, or null (none, or more than one).
-pub fn certifierOf(grants_rec: ?Value) ?[]const u8 {
-    const g = grants_rec orelse return null;
-    const roles = g.get("roles") orelse return null;
-    const keys = roles.get(CERTIFIER_ROLE) orelse return null;
-    if (keys != .array or keys.array.len != 1) return null;
-    const k = Value.bytesOf(keys.array[0]) orelse return null;
+/// The instance's identity key from an input's `self.identity` (the kernel writes it), or null.
+pub fn identityOf(a: Allocator, in: Value) !?[]const u8 {
+    const self: Value = in.get("self") orelse return null;
+    const k = (try sk.keyOf(a, self.get("identity"))) orelse return null;
     return if (secp.isKey(k)) k else null;
 }
 
-/// §5.1 (pure): the trust anchor and the endpoints.
-pub fn manifestAnswer(a: Allocator, cfg: Config, grants_rec: ?Value) !Value {
-    const certifier = certifierOf(grants_rec) orelse return plainError(a, 503, "no certifier: grant onboard.certifier to one key");
+/// §5.1 (pure): the trust anchor — the instance's own key, the certificates' certifier — and the
+/// endpoints.
+pub fn manifestAnswer(a: Allocator, cfg: Config, identity: ?[]const u8) !Value {
+    const certifier = identity orelse return plainError(a, 503, "no identity key in the input (self.identity)");
     var t = cbor.MapBuilder.init(a);
     try t.put("name", cbor.optStr(cfg.name));
     try t.put("note", cbor.optStr(cfg.note));
@@ -1057,9 +744,8 @@ pub fn manifestAnswer(a: Allocator, cfg: Config, grants_rec: ?Value) !Value {
     return jsonAnswer(a, 200, m.value());
 }
 
-fn manifest(a: Allocator) !Value {
-    const g: ?Value = if (try sk.head(a, GRANTS_HEAD)) |c| try sk.getOpt(a, c) else null;
-    return manifestAnswer(a, try config(a), g);
+fn manifest(a: Allocator, in: Value) !Value {
+    return manifestAnswer(a, try config(a), try identityOf(a, in));
 }
 
 // ---------------------------------------------------------------- tests
@@ -1113,15 +799,13 @@ test "route: each function only the way the kernel runs it" {
     };
     try testing.expectEqual(Fn.register, route(try T.step(a, "register")).?);
     try testing.expectEqual(Fn.profile, route(try T.step(a, "profile")).?);
-    try testing.expectEqual(Fn.certified, route(try T.step(a, "certified")).?);
-    try testing.expectEqual(Fn.imported, route(try T.step(a, "imported")).?);
-    try testing.expectEqual(Fn.importable, route(try T.call(a, "importable", "check")).?);
-    try testing.expect(route(try T.step(a, "importable")) == null);
-    try testing.expect(route(try T.call(a, "imported", "check")) == null);
-    try testing.expect(route(try T.call(a, "importable", "read")) == null);
+    // The host-side certifier's and the import's functions are gone.
+    try testing.expect(route(try T.step(a, "certified")) == null);
+    try testing.expect(route(try T.step(a, "imported")) == null);
+    try testing.expect(route(try T.call(a, "certifiable", "check")) == null);
+    try testing.expect(route(try T.call(a, "importable", "check")) == null);
     try testing.expectEqual(Fn.registrable, route(try T.call(a, "registrable", "check")).?);
     try testing.expectEqual(Fn.profilable, route(try T.call(a, "profilable", "check")).?);
-    try testing.expectEqual(Fn.certifiable, route(try T.call(a, "certifiable", "check")).?);
     try testing.expectEqual(Fn.resolve, route(try T.call(a, "resolve", "read")).?);
     try testing.expectEqual(Fn.search, route(try T.call(a, "search", "read")).?);
     try testing.expectEqual(Fn.manifest, route(try T.call(a, "manifest", "read")).?);
@@ -1225,7 +909,7 @@ test "reserved names, labels, handle queries" {
     try testing.expectEqualStrings("dave d", (try queryParam(a, "?q=dave+d", "q")).?);
 }
 
-test "the register facts and the resumed step's choice" {
+test "the register facts and the answer" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1236,218 +920,28 @@ test "the register facts and the resumed step's choice" {
     try testing.expectEqualStrings("onboard/handle/dave", Value.str(h.get("event")).?);
     try testing.expectEqualSlices(u8, reg.key, Value.bytesOf(h.get("subject")).?);
     try testing.expectEqualStrings(serial, Value.str(h.get("serialNumber")).?);
-    const bid = try cbor.cidOfValue(a, h);
-    const i = try issueFact(a, reg, "skein.nexus", "https://m", serial, bid, 5, req);
-    try testing.expectEqualStrings(ISSUE_FACT, Value.str(i.get("event")).?);
-    try testing.expectEqualSlices(u8, bid, Value.cidOf(i.get("binding")).?);
     const kf = try keyFact(a, reg, 5, req);
     try testing.expectEqualStrings("onboard/key/" ++ vector_key, Value.str(kf.get("event")).?);
-    // Resumed: its own binding answers; another registration's waits.
-    try testing.expectEqual(Resumed.answer, resumed(.null, h, req));
-    try testing.expectEqual(Resumed.wait, resumed(.null, h, try cbor.cidOfValue(a, cbor.string("request 2"))));
-}
-
-/// An issue record as the index holds it, and a pair of certificate copies for it.
-fn testIssue(a: Allocator) !Value {
-    const reg = (try parseRegistration(a, try daveBody(a))).ok;
-    const req = try cbor.cidOfValue(a, cbor.string("request 1"));
-    var m = cbor.MapBuilder.init(a);
-    const f = try issueFact(a, reg, "skein.nexus", "https://m", try serialOf(a, req), req, 5, req);
-    for (f.map) |e| try m.put(e.key, e.value);
-    try m.put("kind", cbor.string("event"));
-    try m.put("app", cbor.string("onboard"));
-    return m.value();
-}
-
-fn testCopy(a: Allocator, iss: Value, certifier: []const u8, handle_field: []const u8, domain_field: []const u8) !Value {
-    var fs = cbor.MapBuilder.init(a);
-    try fs.put("handle", cbor.string(handle_field));
-    try fs.put("domain", cbor.string(domain_field));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("type", cbor.string(HANDLE_TYPE));
-    try m.put("serialNumber", iss.get("serialNumber"));
-    try m.put("subject", cbor.string(try sk.hex(a, Value.bytesOf(iss.get("subject")).?)));
-    try m.put("certifier", cbor.string(try sk.hex(a, certifier)));
-    try m.put("revocationOutpoint", cbor.string(NO_REVOCATION));
-    try m.put("fields", fs.value());
-    try m.put("signature", cbor.string("3044"));
-    return m.value();
-}
-
-fn testCertifiedReq(a: Allocator, iss_cid: []const u8, c: Value, holder: Value) !Value {
-    var p = cbor.MapBuilder.init(a);
-    try p.put("s", cbor.int(3));
-    try p.put("i", cbor.int(2));
-    try p.put("thread", cbor.cidv(iss_cid));
-    var b = cbor.MapBuilder.init(a);
-    try b.put("issue", cbor.cidv(iss_cid));
-    try b.put("place", p.value());
-    try b.put("certificate", c);
-    try b.put("holder", holder);
-    return testReq(a, "POST", "application/cbor", try cbor.encode(a, b.value()));
-}
-
-fn testHolder(a: Allocator, c: Value, keyring: Value) !Value {
-    return kv(a, &.{ .{ .key = "certificate", .value = c }, .{ .key = "keyringForSubject", .value = keyring } });
-}
-
-test "certifiable: the copies against their issue" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const iss = try testIssue(a);
-    const iss_cid = try cbor.cidOfValue(a, iss);
-    const certifier = sk.unhex(a, other_key).?;
-    const plain = try testCopy(a, iss, certifier, try base64(a, "dave"), try base64(a, "skein.nexus"));
-    const enc = try testCopy(a, iss, certifier, "Y2lwaGVy", "Y2lwaGVy");
+    // The certificate fact, and the registration's answer from it: the holder's copy and keyring.
+    const bid = try cbor.cidOfValue(a, h);
+    const plain = try kv(a, &.{.{ .key = "serialNumber", .value = cbor.string(serial) }});
+    const held = try kv(a, &.{.{ .key = "fields", .value = try kv(a, &.{.{ .key = "handle", .value = cbor.string("Y2lwaGVy") }}) }});
     const ring = try kv(a, &.{ .{ .key = "handle", .value = cbor.string("a2V5") }, .{ .key = "domain", .value = cbor.string("a2V5") } });
-    const ok = try testCertifiedReq(a, iss_cid, plain, try testHolder(a, enc, ring));
-    const d = try certifiedDecision(a, ok, certifier, iss, null);
-    try testing.expectEqualSlices(u8, iss_cid, d.ok.issue);
-    const fact = try certificateFact(a, iss, d.ok, 9, iss_cid);
+    const holder = try kv(a, &.{ .{ .key = "certificate", .value = held }, .{ .key = "keyringForSubject", .value = ring } });
+    const fact = try certificateFact(a, reg, "skein.nexus", "https://m", serial, bid, .{ .certificate = plain, .holder = holder }, 9, req);
     try testing.expectEqualStrings("onboard/certificate/dave", Value.str(fact.get("event")).?);
     try testing.expectEqualStrings("https://m", Value.str(fact.get("messagebox")).?);
-    const cf = try certifiedFact(a, iss, d.ok, 9, iss_cid);
-    try testing.expectEqualStrings(CERTIFIED_FACT, Value.str(cf.get("event")).?);
-    try testing.expectEqual(@as(i128, 3), Value.intOf(cf.get("place").?.get("s")).?);
-    // The register answer from the certificate fact.
+    try testing.expectEqualSlices(u8, bid, Value.cidOf(fact.get("binding")).?);
+    try testing.expect(fact.get("issue") == null);
     const ans = try registeredAnswer(a, fact);
     const j = try dagjson.decode(a, Value.bytesOf(ans.get("body")).?);
     try testing.expectEqualStrings(vector_key, Value.str(j.get("identityKey")).?);
     try testing.expectEqualStrings("Y2lwaGVy", Value.str(j.get("certificate").?.get("fields").?.get("handle")).?);
     try testing.expectEqualStrings("a2V5", Value.str(j.get("keyringForSubject").?.get("domain")).?);
-
-    const R = struct {
-        fn reason(r: anytype) []const u8 {
-            return r.refused.reason;
-        }
-    };
-    // Signed by another key than the copies name.
-    try testing.expectEqualStrings("certificate: certifier: not the sender's key", R.reason(try certifiedDecision(a, ok, sk.unhex(a, vector_key).?, iss, null)));
-    try testing.expectEqualStrings("ERR_UNSIGNED", (try certifiedDecision(a, ok, null, iss, null)).refused.code);
-    // Not an issue record.
-    try testing.expectEqualStrings("ERR_NO_ISSUE", (try certifiedDecision(a, ok, certifier, try kv(a, &.{.{ .key = "kind", .value = cbor.string("event") }}), null)).refused.code);
-    // The plaintext fields not the issue's.
-    const wrong = try testCopy(a, iss, certifier, try base64(a, "mallory"), try base64(a, "skein.nexus"));
-    try testing.expectEqualStrings("certificate: fields.handle: not base64 of the issue's handle", R.reason(try certifiedDecision(a, try testCertifiedReq(a, iss_cid, wrong, try testHolder(a, enc, ring)), certifier, iss, null)));
-    // A holder copy with another serial.
-    var other = cbor.MapBuilder.init(a);
-    for (enc.map) |e| try other.put(e.key, e.value);
-    try other.put("serialNumber", cbor.string("AAAA"));
-    try testing.expectEqualStrings("holder.certificate: serialNumber: not the issue's", R.reason(try certifiedDecision(a, try testCertifiedReq(a, iss_cid, plain, try testHolder(a, other.value(), ring)), certifier, iss, null)));
-    // A keyring missing a field.
-    const ring1 = try kv(a, &.{.{ .key = "handle", .value = cbor.string("a2V5") }});
-    try testing.expectEqualStrings("ERR_CERTIFICATE", (try certifiedDecision(a, try testCertifiedReq(a, iss_cid, plain, try testHolder(a, enc, ring1)), certifier, iss, null)).refused.code);
-    // An extra field on a copy.
-    var extra = cbor.MapBuilder.init(a);
-    for (plain.map) |e| try extra.put(e.key, e.value);
-    try extra.put("note", cbor.string("x"));
-    try testing.expectEqualStrings("ERR_CERTIFICATE", (try certifiedDecision(a, try testCertifiedReq(a, iss_cid, extra.value(), try testHolder(a, enc, ring)), certifier, iss, null)).refused.code);
-    // Certified already.
-    const dup = try certifiedDecision(a, ok, certifier, iss, fact);
-    try testing.expectEqual(@as(u16, 409), dup.refused.status);
-    // Not CBOR.
-    try testing.expectEqualStrings("ERR_CERTIFIED_BODY", (try certifiedDecision(a, try testReq(a, "POST", "application/json", "{}"), certifier, iss, null)).refused.code);
-}
-
-// The old mainnet host's resolution of shruggr@1sat.app (public): its certificate, as issued.
-const old_certifier = "030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef";
-const old_subject = "022bdd03910e48bb6e16191bd3ab5a56889248d3e63dd278c7b2b18a9ad12dc084";
-const old_certificate =
-    \\{"type":"XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=","fields":{"domain":"MXNhdC5hcHA=","handle":"c2hydWdncg=="},"subject":"022bdd03910e48bb6e16191bd3ab5a56889248d3e63dd278c7b2b18a9ad12dc084","certifier":"030e95ac0b7d11ba94bd5297dd5b3f68023c5f91d726df29b85cdaaa83465053ef","signature":"30440220420a5214fe8f9119a6904b6ccc36959c539a56114f023852fe53683bdf95fcc002207e56a6496d690b833d7f0e4b50590bff7703202f5fe94c14eea87f8ef2ffbdda","serialNumber":"trP3FvXdzcskbUOFzuRXpy4uSm2zoVPT1qu6e3qNpbU=","revocationOutpoint":"0000000000000000000000000000000000000000000000000000000000000000.0"}
-;
-
-fn importReq(a: Allocator, handle: []const u8, key: []const u8, c: Value) !Value {
-    var b = cbor.MapBuilder.init(a);
-    try b.put("handle", cbor.string(handle));
-    try b.put("identityKey", cbor.string(key));
-    try b.put("certificate", c);
-    return testReq(a, "POST", "application/cbor", try cbor.encode(a, b.value()));
-}
-
-fn withField(a: Allocator, m: Value, k: []const u8, v: Value) !Value {
-    var o = cbor.MapBuilder.init(a);
-    for (m.map) |e| try o.put(e.key, e.value);
-    try o.put(k, v);
-    return o.value();
-}
-
-test "importable: the old mainnet certificate passes; each refusal" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const cfg = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"1sat.app\",\"messagebox\":\"https://accounts.1sat.app/messagebox\"}}}"));
-    const certifier = sk.unhex(a, old_certifier).?;
-    const subject = sk.unhex(a, old_subject).?;
-    const c = try dagjson.decode(a, old_certificate);
-    const x = try importReq(a, "shruggr", old_subject, c);
-    const ok = (try importDecision(a, x, certifier, cfg, null, null, null)).ok;
-    try testing.expectEqualStrings("shruggr", ok.handle);
-    try testing.expectEqualSlices(u8, subject, ok.key);
-
-    const R = struct {
-        fn of(d: ImportDecision) Refuse {
-            return d.refused;
-        }
-    };
-    // Signed by another key than the certificate names.
-    const other = sk.unhex(a, other_key).?;
-    try testing.expectEqualStrings("certificate: certifier: not the sender's key", R.of(try importDecision(a, x, other, cfg, null, null, null)).reason);
-    try testing.expectEqualStrings("ERR_METHOD", R.of(try importDecision(a, try testReq(a, "GET", null, ""), certifier, cfg, null, null, null)).code);
-    try testing.expectEqualStrings("ERR_UNSIGNED", R.of(try importDecision(a, x, null, cfg, null, null, null)).code);
-    try testing.expectEqualStrings("ERR_IMPORT_BODY", R.of(try importDecision(a, try testReq(a, "POST", "application/json", "{}"), certifier, cfg, null, null, null)).code);
-    try testing.expectEqualStrings("ERR_IMPORT_BODY", R.of(try importDecision(a, try importReq(a, "Shruggr", old_subject, c), certifier, cfg, null, null, null)).code);
-    try testing.expectEqualStrings("ERR_IMPORT_BODY", R.of(try importDecision(a, try importReq(a, "shruggr", "02", c), certifier, cfg, null, null, null)).code);
-    try testing.expectEqualStrings("ERR_HANDLE_RESERVED", R.of(try importDecision(a, try importReq(a, "id", old_subject, c), certifier, cfg, null, null, null)).code);
-    // The certificate names another handle, another domain, another subject; an extra field.
-    try testing.expectEqualStrings("certificate: fields.handle: not base64 of the issue's handle", R.of(try importDecision(a, try importReq(a, "shruggr2", old_subject, c), certifier, cfg, null, null, null)).reason);
-    const testnet = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"testnet.1sat.app\",\"messagebox\":\"m\"}}}"));
-    try testing.expectEqualStrings("certificate: fields.domain: not base64 of the issue's domain", R.of(try importDecision(a, x, certifier, testnet, null, null, null)).reason);
-    try testing.expectEqualStrings("certificate: subject: not the issue's", R.of(try importDecision(a, try importReq(a, "shruggr", other_key, c), certifier, cfg, null, null, null)).reason);
-    try testing.expectEqualStrings("ERR_CERTIFICATE", R.of(try importDecision(a, try importReq(a, "shruggr", old_subject, try withField(a, c, "note", cbor.string("x"))), certifier, cfg, null, null, null)).code);
-    try testing.expectEqualStrings("ERR_CERTIFICATE", R.of(try importDecision(a, try importReq(a, "shruggr", old_subject, try withField(a, c, "serialNumber", cbor.string(""))), certifier, cfg, null, null, null)).code);
-
-    // The facts it files, and what then reads them.
-    const req = try cbor.cidOfValue(a, cbor.string("the import"));
-    const reg: Registration = .{ .username = ok.handle, .key = ok.key, .signature = "" };
-    const bind = try handleFact(a, reg, cfg.domain, cfg.messagebox.?, Value.str(c.get("serialNumber")).?, 7, req);
-    const bid = try cbor.cidOfValue(a, bind);
-    const cf = try importedCertificateFact(a, ok, cfg.domain, cfg.messagebox.?, bid, 7, req);
-    try testing.expectEqualStrings("onboard/certificate/shruggr", Value.str(cf.get("event")).?);
-    try testing.expect(cf.get("issue") == null and cf.get("holder") == null);
-    try testing.expectEqualSlices(u8, bid, Value.cidOf(cf.get("binding")).?);
-    try testing.expectEqualStrings("trP3FvXdzcskbUOFzuRXpy4uSm2zoVPT1qu6e3qNpbU=", Value.str(bind.get("serialNumber")).?);
-    const kf = try keyFact(a, reg, 7, req);
-    // resolve answers the certificate as filed.
-    const res = try resolution(a, cfg, "shruggr", "1sat.app", bind, cf, null);
-    const j = try dagjson.decode(a, Value.bytesOf(res.get("body")).?);
-    try testing.expectEqualStrings(old_subject, Value.str(j.get("identityKey")).?);
-    try testing.expectEqualSlices(u8, try dagjson.encode(a, c), try dagjson.encode(a, j.get("certificate").?));
-    try testing.expectEqualStrings("https://accounts.1sat.app/messagebox", Value.str(j.get("messagebox")).?);
-    // A registration waiting on that handle's certificate is not answered by it.
-    try testing.expectEqual(Resumed.wait, resumed(cf, bind, try cbor.cidOfValue(a, cbor.string("a registration"))));
-
-    // Imported already, registered here otherwise, taken, the key holding another handle; no messagebox.
-    try testing.expectEqualStrings("ERR_IMPORTED", R.of(try importDecision(a, x, certifier, cfg, kf, bind, cf)).code);
-    const newer = try kv(a, &.{.{ .key = "certificate", .value = try withField(a, c, "signature", cbor.string("3044")) }});
-    try testing.expectEqualStrings("ERR_REGISTERED", R.of(try importDecision(a, x, certifier, cfg, kf, bind, newer)).code);
-    const taken = try kv(a, &.{.{ .key = "subject", .value = .{ .bytes = other } }});
-    try testing.expectEqualStrings("ERR_HANDLE_TAKEN", R.of(try importDecision(a, x, certifier, cfg, null, taken, null)).code);
-    const held = try kv(a, &.{.{ .key = "handle", .value = cbor.string("bob") }});
-    try testing.expectEqualStrings("already registered as bob", R.of(try importDecision(a, x, certifier, cfg, held, null, null)).reason);
-    const nomb = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"1sat.app\"}}}"));
-    try testing.expectEqualStrings("ERR_NO_MESSAGEBOX", R.of(try importDecision(a, x, certifier, nomb, null, null, null)).code);
-
-    // After an import the handle is held as a registration's is: a registration by another key is
-    // refused taken; the key's own re-registration passes (a new issue, the binding's messagebox kept).
-    const dave = sk.unhex(a, vector_key).?;
-    const dreg: Registration = .{ .username = "dave", .key = dave, .signature = "" };
-    const dbind = try handleFact(a, dreg, "skein.nexus", "https://m", "S", 7, req);
-    const dkey = try keyFact(a, dreg, 7, req);
-    const dx = try testReq(a, "POST", "application/json", try daveBody(a));
-    try testing.expect((try registration(a, dx, dave, try nexus(a), dkey, dbind)) == .ok);
-    const ox = try kv(a, &.{.{ .key = "subject", .value = .{ .bytes = other } }});
-    try testing.expectEqualStrings("ERR_HANDLE_TAKEN", (try registration(a, dx, dave, try nexus(a), null, ox)).refused.code);
+    // resolve answers the resolver's copy.
+    const res = try resolution(a, try nexus(a), "dave", "skein.nexus", h, fact, null);
+    const rj = try dagjson.decode(a, Value.bytesOf(res.get("body")).?);
+    try testing.expectEqualStrings(serial, Value.str(rj.get("certificate").?.get("serialNumber")).?);
 }
 
 test "the profile: its signature and shape, an avatar's URL, the decision" {
@@ -1547,26 +1041,24 @@ test "search: the prefix, its order, the limit and truncated" {
     try testing.expectEqualStrings("anna", Value.str(two.picked[1].get("handle")).?);
 }
 
-test "the manifest: the one certifier from the grants; none or two → 503" {
+test "the manifest: the instance's own key; none in the input → 503" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const cfg = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"1sat.app\",\"origin\":\"https://id.1sat.app/\",\"name\":\"1sat.app\"}}}"));
     const key = sk.unhex(a, vector_key).?;
-    const G = struct {
-        fn of(al: Allocator, keys: []const Value) !Value {
-            return kv(al, &.{ .{ .key = "kind", .value = cbor.string("grants") }, .{ .key = "roles", .value = try kv(al, &.{.{ .key = CERTIFIER_ROLE, .value = .{ .array = keys } }}) } });
-        }
-    };
-    const one = try manifestAnswer(a, cfg, try G.of(a, &.{.{ .bytes = key }}));
+    // A read's input as the kernel writes it: self {handle, identity}.
+    const in = try kv(a, &.{.{ .key = "self", .value = try kv(a, &.{ .{ .key = "handle", .value = cbor.string("accounts") }, .{ .key = "identity", .value = .{ .bytes = key } } }) }});
+    try testing.expectEqualSlices(u8, key, (try identityOf(a, in)).?);
+    const one = try manifestAnswer(a, cfg, try identityOf(a, in));
     try testing.expectEqual(@as(i128, 200), Value.intOf(one.get("status")).?);
     const j = try dagjson.decode(a, Value.bytesOf(one.get("body")).?);
     try testing.expectEqualStrings(vector_key, Value.str(j.get("metanet").?.get("trust").?.get("publicKey")).?);
     try testing.expectEqualStrings("1sat.app", Value.str(j.get("metanet").?.get("trust").?.get("name")).?);
     try testing.expectEqualStrings("https://id.1sat.app/.well-known/metanet-handles/resolve", Value.str(j.get("metanet").?.get("handles").?.get("resolve")).?);
     try testing.expectEqualStrings("1.0", Value.str(j.get("metanet").?.get("handles").?.get("version")).?);
+    try testing.expect((try identityOf(a, try kv(a, &.{}))) == null);
     try testing.expectEqual(@as(i128, 503), Value.intOf((try manifestAnswer(a, cfg, null)).get("status")).?);
-    try testing.expectEqual(@as(i128, 503), Value.intOf((try manifestAnswer(a, cfg, try G.of(a, &.{ .{ .bytes = key }, .{ .bytes = key } }))).get("status")).?);
 }
 
 test "the configuration: the domain and origin, defaults" {
@@ -1585,16 +1077,15 @@ test "the configuration: the domain and origin, defaults" {
     try testing.expectEqualStrings("", set.ordfs);
 }
 
-test "the manifest file: its rows, its role, nothing the kernel does not take" {
+test "the manifest file: its rows, no role, nothing the kernel does not take" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const m = try dagjson.decode(a, @import("app_json").text);
     try testing.expectEqualStrings(NAME, Value.str(m.get("name")).?);
-    for ([_][]const u8{ "filters", "provides", "requires", "services" }) |k| try testing.expect(m.get(k) == null);
-    try testing.expect(Value.str(m.get("roles").?.get("certifier")) != null);
+    for ([_][]const u8{ "filters", "provides", "requires", "services", "roles" }) |k| try testing.expect(m.get(k) == null);
     const rows = m.get("routes").?.array;
-    try testing.expectEqual(@as(usize, 7), rows.len);
+    try testing.expectEqual(@as(usize, 5), rows.len);
     var seen: usize = 0;
     for (rows) |r| {
         const path = Value.str(r.get("path")).?;
@@ -1607,22 +1098,10 @@ test "the manifest file: its rows, its role, nothing the kernel does not take" {
             try testing.expectEqualStrings("onboard.registrable", Value.str(r.get("checks").?.array[0]).?);
             seen += 1;
         }
-        if (eql(u8, path, "/onboard/certified")) {
-            try testing.expectEqualStrings(CERTIFIER_ROLE, Value.str(r.get("role")).?);
-            try testing.expectEqualStrings("onboard.certifiable", Value.str(r.get("checks").?.array[0]).?);
-            seen += 1;
-        }
-        if (eql(u8, path, "/onboard/imported")) {
-            try testing.expectEqualStrings("onboard.imported", handler);
-            try testing.expectEqualStrings(CERTIFIER_ROLE, Value.str(r.get("role")).?);
-            try testing.expectEqualStrings("onboard.importable", Value.str(r.get("checks").?.array[0]).?);
-            try testing.expect(r.get("recheck") == null);
-            seen += 1;
-        }
         if (eql(u8, Value.str(r.get("kind")).?, "read")) {
             try testing.expectEqualStrings("anyone", Value.str(r.get("role")).?);
             seen += 1;
         }
     }
-    try testing.expectEqual(@as(usize, 6), seen);
+    try testing.expectEqual(@as(usize, 4), seen);
 }
