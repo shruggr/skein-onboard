@@ -4,10 +4,9 @@
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x9428be2eb46a85de,
     .dependencies = .{
-        // skein next one-key build: the local skein-sdk worktree `wt-skein-sdk-onekey` (branch
-        // `one-key`: next + bsvz main 629a281 with the BRC-52 certificate code); back to
-        // `../wt-skein-sdk-next` once that is merged, a URL+hash pin when it is released.
-        .skein_sdk = .{ .path = "../wt-skein-sdk-onekey" },
+        // skein next: the local skein-sdk worktree (branch `next`), a path dependency while `next` is
+        // local; a URL+hash pin when it is released.
+        .skein_sdk = .{ .path = "../wt-skein-sdk-next" },
     },
     .paths = .{
         "build.zig",
