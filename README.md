@@ -60,19 +60,24 @@ plaintext) and the holder's (fields encrypted in the app with their field keys, 
 encrypted for the subject: `keyringForSubject`), each the JSON shape `{type, serialNumber, subject,
 certifier, revocationOutpoint, fields: {handle, domain}, signature}` (keys hex; `revocationOutpoint` the
 disabled `00…00.0`; `certifier` the instance's identity key, `self.identity`). The bytes are bsvz's BRC-52
-code (`chain.bsvz.auth.certificates`).
+code (`bsvz.auth.certificates`).
 
-- First step: decided again, the draw made, the four key operations launched through the signer app
-  (createSignature of each copy under `[2, "certificate signature"]`, counterparty anyone; encrypt of each
-  field key under `[2, "certificate field encryption"]`, key ID the field name, counterparty the
-  registrant), the binding and the key's fact (first time) stated, the draw kept, and the first operation
-  awaited.
-- Each later step is resumed by one operation's end. A signature is checked with `secp.verifyAnyoneKey`
-  against `self.identity` before it is kept; an encrypted field key is the host's answer (encrypted for the
-  registrant, it cannot be checked here). A failed operation, or a signature that does not verify, fails
-  the registration: no certificate is stated.
-- The last step checks both signatures again, states `onboard/certificate/<h>` and answers `{handle,
-  domain, identityKey, messagebox, certificate: <the holder's copy>, keyringForSubject}`.
+The four key operations (createSignature of each copy under `[2, "certificate signature"]`, counterparty
+anyone; encrypt of each field key under `[2, "certificate field encryption"]`, key ID the field name,
+counterparty the registrant) are bsvz's ProtoWallet methods over signing threads (the SDK's
+`signer.ProtoWallet`): a method whose answer is not there yet launches its thread through the signer app
+(once) and fails "not yet"; resumed, the step calls the same methods again with the same arguments.
+
+- First step: decided again, the draw made, the binding and the key's fact (first time) stated, the draw
+  kept; the four operations called, so all four signing threads are launched in this step; it awaits one.
+- Each later step is resumed by one operation's end and calls the four again: an answered one is read
+  from its signing thread (this step's `resolved`, else its `kernel/thread/<T>` fact), one not answered
+  yet is awaited, none is launched again. A failed operation fails the registration: no certificate is
+  stated.
+- The step with all four answered checks both copies against `self.identity` (bsvz's
+  `Certificate.verify`, as anyone checks it; an encrypted field key is the host's answer, encrypted for the
+  registrant, it cannot be checked here), states `onboard/certificate/<h>` and answers `{handle, domain,
+  identityKey, messagebox, certificate: <the holder's copy>, keyringForSubject}`.
 
 A key registering its own handle again gets a new certificate (a new serial, the handle's messagebox kept).
 If a registration fails after its first step, the binding stands with no certificate (resolve answers 503

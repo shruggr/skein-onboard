@@ -1,7 +1,7 @@
 // skein-onboard: the host's BRC-169 server, a skein app (skein next, event-first). Zig 0.16.0,
-// wasm32-wasi, over the SDK (skein-sdk: `cbor`, `sk`, `app`, `check`, `dagjson`, `secp`, `signer`, and
-// `chain` for bsvz's BRC-52 certificate code) — a path dependency on a local skein-sdk worktree while
-// skein next is local.
+// wasm32-wasi, over the SDK (skein-sdk: `cbor`, `sk`, `app`, `check`, `dagjson`, `signer`, and `bsvz`
+// for the signature checks and the BRC-52 certificate code) — a path dependency on a local skein-sdk
+// worktree while skein next is local.
 //
 //   zig build        → zig-out/bin/onboard.wasm
 //   zig build bin    the same, written to bin/onboard.wasm (the app tree's module; committed)
@@ -42,9 +42,9 @@ pub fn build(b: *std.Build) void {
 }
 
 fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
-    // No wallet: the codecs, the signature checks, the program helpers, the signer client, and the
-    // chain module for bsvz (`chain.bsvz.auth.certificates`, BRC-52).
-    const sdk = b.dependency("skein_sdk", .{ .target = t, .optimize = o, .wallet = false, .chain = true });
+    // No wallet, no chain: the codecs, the program helpers, the signer client, and bsvz (the
+    // signature checks, the ProtoWallet, `bsvz.auth.certificates`, BRC-52).
+    const sdk = b.dependency("skein_sdk", .{ .target = t, .optimize = o, .wallet = false, .chain = false });
     return b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = t,
@@ -56,9 +56,8 @@ fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMod
             .{ .name = "app", .module = sdk.module("app") },
             .{ .name = "check", .module = sdk.module("check") },
             .{ .name = "dagjson", .module = sdk.module("dagjson") },
-            .{ .name = "secp", .module = sdk.module("secp") },
             .{ .name = "signer", .module = sdk.module("signer") },
-            .{ .name = "chain", .module = sdk.module("chain") },
+            .{ .name = "bsvz", .module = sdk.module("bsvz") },
         },
     });
 }

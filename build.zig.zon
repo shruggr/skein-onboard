@@ -4,9 +4,9 @@
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x9428be2eb46a85de,
     .dependencies = .{
-        // skein next: the local skein-sdk worktree (branch `next`), a path dependency while `next` is
+        // skein next: the local skein-sdk worktree (branch `one-secp`), a path dependency while `next` is
         // local; a URL+hash pin when it is released.
-        .skein_sdk = .{ .path = "../wt-skein-sdk-next" },
+        .skein_sdk = .{ .path = "../wt-skein-sdk-secp" },
     },
     .paths = .{
         "build.zig",

@@ -39,10 +39,11 @@ const sk = @import("sk");
 const app = @import("app");
 const check = @import("check");
 const dagjson = @import("dagjson");
-const secp = @import("secp");
 const signer = @import("signer");
-const chain = @import("chain");
-const certs = chain.bsvz.auth.certificates;
+const bsvz = @import("bsvz");
+const certs = bsvz.auth.certificates;
+const ec = bsvz.primitives.ec;
+const PW = bsvz.wallet.proto_wallet.ProtoWallet;
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -237,7 +238,7 @@ pub fn outpointText(a: Allocator, b: []const u8) !?[]u8 {
     var txid: [32]u8 = undefined;
     for (0..32) |i| txid[i] = b[31 - i];
     const vout = std.mem.readInt(u32, b[32..36], .little);
-    return try std.fmt.allocPrint(a, "{s}_{d}", .{ try sk.hex(a, &txid), vout });
+    return try std.fmt.allocPrint(a, "{s}_{d}", .{ try std.fmt.allocPrint(a, "{x}", .{txid[0..]}), vout });
 }
 
 fn concat(a: Allocator, x: []const u8, y: []const u8) ![]u8 {
@@ -248,7 +249,7 @@ pub fn handleName(a: Allocator, h: []const u8) ![]u8 {
     return concat(a, HANDLE_FACT, h);
 }
 pub fn keyName(a: Allocator, key: []const u8) ![]u8 {
-    return concat(a, KEY_FACT, try sk.hex(a, key));
+    return concat(a, KEY_FACT, try std.fmt.allocPrint(a, "{x}", .{key}));
 }
 pub fn certificateName(a: Allocator, h: []const u8) ![]u8 {
     return concat(a, CERTIFICATE_FACT, h);
@@ -340,7 +341,7 @@ pub fn parseRegistration(a: Allocator, raw: []const u8) !union(enum) { ok: Regis
     const username = try std.ascii.allocLowerString(a, std.mem.trim(u8, Value.str(b.get("username")) orelse "", " \t\r\n"));
     const key = Value.str(b.get("identityKey")) orelse return .{ .fail = want };
     const sig = Value.str(b.get("signature")) orelse return .{ .fail = want };
-    if (!secp.isIdentity(key) or !isHex(sig)) return .{ .fail = want };
+    if (!isIdentity(key) or !isHex(sig)) return .{ .fail = want };
     if (!isLabel(username)) return .{ .fail = .{ .status = 400, .code = "ERR_INVALID_REGISTRATION", .reason = "the username is a host name label: a-z, 0-9 and -, at most 63" } };
     return .{ .ok = .{ .username = username, .key = sk.unhex(a, key).?, .signature = sk.unhex(a, sig).? } };
 }
@@ -350,9 +351,27 @@ pub fn registerText(a: Allocator, username: []const u8, domain: []const u8) ![]u
     return std.fmt.allocPrint(a, "register {s}@{s}", .{ username, domain });
 }
 
-/// Whether `signature` is the key's over `register <username>@<domain>`.
+/// Whether `signature` is the key's over `register <username>@<domain>`: [2, "skein register"], key
+/// ID the username, counterparty anyone (the anyone ProtoWallet's verifySignature).
 pub fn registrationSigned(a: Allocator, r: Registration, domain: []const u8) !bool {
-    return secp.verifyAnyoneKey(r.key, 2, REGISTER_PROTOCOL, r.username, try registerText(a, r.username, domain), r.signature);
+    return anyoneSigned(a, r.key, .{ .security_level = 2, .name = REGISTER_PROTOCOL }, r.username, try registerText(a, r.username, domain), r.signature);
+}
+
+/// Whether `signature` is `key`'s, by its child for `protocol` and `key_id` with counterparty
+/// anyone, over `data`: bsvz's anyone ProtoWallet, verifySignature (BRC-3, BRC-43 as go-sdk reads
+/// them). A key that is no point, a protocol or key ID BRC-43 refuses, a DER std's reader refuses:
+/// false.
+fn anyoneSigned(a: Allocator, key: []const u8, protocol: bsvz.primitives.key_deriver.Protocol, key_id: []const u8, data: []const u8, signature: []const u8) !bool {
+    const k = ec.PublicKey.fromSec1(key) catch return false;
+    PW.anyone().verifySignature(a, .{ .protocol = protocol, .key_id = key_id, .counterparty = .{ .type_ = .other, .public_key = k }, .data = data, .signature = signature }) catch |e| return if (e == error.OutOfMemory) e else false;
+    return true;
+}
+
+/// A compressed key in lower-case hex (its shape: 02 or 03, then 64 hex digits).
+fn isIdentity(s: []const u8) bool {
+    if (s.len != 66 or s[0] != '0' or (s[1] != '2' and s[1] != '3')) return false;
+    for (s[2..]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    return true;
 }
 
 /// The registration as `registrable` decides it, over the latest `onboard/key/<hex>` (`key_rec`) and
@@ -444,17 +463,50 @@ pub const Issued = struct { certificate: Value, holder: Value };
 
 /// `register`: the request's handler thread. Its first step decides again (as the check decided it
 /// at this same head), draws the serial number, the two field keys and their IVs from the step's
-/// randomness, launches the four key operations as signing threads through the signer app, states
-/// the binding and the key's fact (first time), keeps what it drew, and awaits the first operation.
-/// Each later step is resumed by one operation's end: a signature is checked against the instance's
-/// key before it is kept, any failure fails the thread (nothing more is stated), and the last
-/// states the certificate and answers the holder's copy.
+/// randomness, states the binding and the key's fact (first time) and keeps what it drew. Every step
+/// then calls the four key operations (`keyWork`) through bsvz's ProtoWallet over signing threads
+/// (the SDK's `signer.ProtoWallet`): in the first step each launches its signing thread and the step
+/// awaits; a resumed step calls them again with the same arguments, each answered from its thread
+/// or still awaited, none launched again. Any failure fails the thread (nothing more is stated);
+/// with all four answered, both copies are checked against the instance's key (bsvz's
+/// Certificate.verify), the certificate is stated and the holder's copy answered.
 fn register(a: Allocator, in: Value) !Value {
-    if (in.get("tip") == null) return registerFirst(a, in);
-    return registerResumed(a, in);
+    var pending: ?[]const u8 = null;
+    var failure: ?[]const u8 = null;
+    const pw: signer.ProtoWallet = .{ .key_ops = .{ .a = a, .in = in, .pending = &pending, .failure = &failure } };
+    const identity = (pw.getPublicKey(a, .{ .identity_key = true }) catch |e| return if (e == error.NoIdentity) sk.report("register: no identity key in the input (self.identity)") else e).toCompressedSec1();
+    const st: State = if (in.get("tip") == null) switch (try registerFirst(a, in, identity)) {
+        .ok => |x| x,
+        .answer => |v| return v,
+    } else blk: {
+        const tip = Value.cidOf(in.get("tip")) orelse return sk.report("register: a resumed step with no tip");
+        const kept = try sk.kept(a, tip);
+        if (kept.len == 0) return sk.report("register: a resumed step with nothing kept");
+        const x = try stateOf(a, try sk.get(a, kept[0]));
+        if (!eql(u8, &identity, &x.issue.certifier)) return sk.report("register: the instance's identity is not the one the registration began with");
+        break :blk x;
+    };
+    const u = try st.issue.unsigned(a);
+    const ans = keyWork(a, pw, st.issue, u) catch |e| switch (e) {
+        error.NotYet => {
+            try sk.awaitThread(pending.?);
+            return sk.report("register: the await returned");
+        },
+        error.KeyOperationFailed => return sk.report(try std.fmt.allocPrint(a, "register: a key operation failed: {s}", .{failure orelse ""})),
+        else => return e,
+    };
+    const issued = switch (try st.issue.issued(a, u, ans)) {
+        .ok => |x| x,
+        .refused => |why| return sk.report(why),
+    };
+    const reg = Registration{ .username = st.issue.handle, .key = &st.issue.subject, .signature = "" };
+    const fact = try certificateFact(a, reg, st.issue.domain, st.messagebox, try base64(a, &st.issue.draw.serial), st.binding, issued, st.at, st.request);
+    _ = try sk.emitEvent(a, fact);
+    return registeredAnswer(a, fact);
 }
 
-fn registerFirst(a: Allocator, in: Value) !Value {
+/// The first step: the decision, the draw, the binding and the key's fact, what is kept.
+fn registerFirst(a: Allocator, in: Value, identity: [33]u8) !union(enum) { ok: State, answer: Value } {
     const args = in.get("args") orelse return sk.report("no args");
     const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
     const cfg = try config(a);
@@ -465,59 +517,54 @@ fn registerFirst(a: Allocator, in: Value) !Value {
     const reg = switch (try registration(a, args, caller, cfg, key_rec, bind_rec)) {
         .ok => |x| x,
         // Cannot be after the check at this same head; answered as the check would refuse it.
-        .refused => |x| return errorAnswer(a, x),
+        .refused => |x| return .{ .answer = try errorAnswer(a, x) },
     };
-    const identity = (try signer.identityOf(a, in)) orelse return sk.report("register: no identity key in the input (self.identity)");
     const d = try drawFor();
     const iss = Issue{ .handle = reg.username, .domain = cfg.domain, .subject = reg.key[0..33].*, .certifier = identity, .draw = d };
-    const u = try iss.unsigned(a);
-    // The four key operations, each a signing thread through the signer app, named by its purpose.
-    var threads: [4][]const u8 = undefined;
-    threads[0] = try signer.createSignature(a, 2, SIGNATURE_PROTOCOL, &u.key_id, .anyone, u.plain_preimage);
-    threads[1] = try signer.createSignature(a, 2, SIGNATURE_PROTOCOL, &u.key_id, .anyone, u.holder_preimage);
-    for (FIELD_NAMES, 0..) |name, i|
-        threads[2 + i] = try signer.encrypt(a, 2, FIELD_PROTOCOL, name, .{ .key = iss.subject }, &d.keys[i]);
     const mb = messageboxFor(cfg, bind_rec) orelse "";
     const when = at(in);
     const binding = try sk.emitEvent(a, try handleFact(a, reg, cfg.domain, mb, try base64(a, &d.serial), when, request));
     if (key_rec == null) _ = try sk.emitEvent(a, try keyFact(a, reg, when, request));
-    try sk.keep(try sk.put(a, try stateValue(a, .{ .issue = iss, .messagebox = mb, .threads = threads, .binding = binding, .request = request, .at = when })));
-    try sk.awaitThread(threads[0]);
-    return sk.report("register: the await returned");
+    const st: State = .{ .issue = iss, .messagebox = mb, .binding = binding, .request = request, .at = when };
+    try sk.keep(try sk.put(a, try stateValue(a, st)));
+    return .{ .ok = st };
 }
 
-fn registerResumed(a: Allocator, in: Value) !Value {
-    const tip = Value.cidOf(in.get("tip")) orelse return sk.report("register: a resumed step with no tip");
-    const kept = try sk.kept(a, tip);
-    if (kept.len == 0) return sk.report("register: a resumed step with nothing kept");
-    const st = try stateOf(a, try sk.get(a, kept[0]));
-    const identity = (try signer.identityOf(a, in)) orelse return sk.report("register: no identity key in the input (self.identity)");
-    if (!eql(u8, &identity, &st.issue.certifier)) return sk.report("register: the instance's identity is not the one the registration began with");
-    var bodies: [4][]const u8 = undefined;
-    for (kept[1..], 0..) |c, i| bodies[i] = Value.bytesOf((try sk.get(a, c)).get("body")) orelse return sk.report("register: a kept result with no body");
-    const n = kept.len - 1;
-    if (n >= 4) return sk.report("register: resumed after its four key operations");
-    const got = signer.outcomeOf(in, st.threads[n]) orelse return sk.report("register: resumed by no awaited key operation");
-    bodies[n] = switch (try accept(a, st.issue, n, got)) {
-        .ok => |b| b,
-        .refused => |why| return sk.report(why),
+/// The four key operations' answers: the two copies' signatures (the resolver's, the holder's), and
+/// each field key encrypted for the subject (FIELD_NAMES order).
+pub const Answers = struct { signatures: [2]bsvz.crypto.DerSignature, keyring: [2][]const u8 };
+
+/// The four key operations for `iss` through `pw` (bsvz's ProtoWallet; in a step the SDK's
+/// `signer.ProtoWallet`): createSignature [2, "certificate signature"], the key ID, counterparty
+/// anyone, over each copy's preimage; encrypt [2, "certificate field encryption"], key ID the
+/// field's name, counterparty the subject, each field key. All four are called, so in one step each
+/// not answered yet is launched (once); `error.NotYet` when any is not answered yet.
+pub fn keyWork(a: Allocator, pw: anytype, iss: Issue, u: Issue.Unsigned) !Answers {
+    var out: Answers = undefined;
+    var not_yet = false;
+    const preimages = [2][]const u8{ u.plain_preimage, u.holder_preimage };
+    for (preimages, 0..) |data, i|
+        if (try yet(pw.createSignature(a, .{ .protocol = .{ .security_level = 2, .name = SIGNATURE_PROTOCOL }, .key_id = &u.key_id, .data = data }), &not_yet)) |sig| {
+            out.signatures[i] = sig;
+        };
+    const subject: bsvz.primitives.key_deriver.Counterparty = .{ .type_ = .other, .public_key = try ec.PublicKey.fromSec1(&iss.subject) };
+    for (FIELD_NAMES, 0..) |name, i|
+        if (try yet(pw.encrypt(a, .{ .protocol = .{ .security_level = 2, .name = FIELD_PROTOCOL }, .key_id = name, .counterparty = subject, .plaintext = &iss.draw.keys[i] }), &not_yet)) |ring| {
+            out.keyring[i] = ring;
+        };
+    if (not_yet) return error.NotYet;
+    return out;
+}
+
+/// A key operation's result, or null (and `not_yet` set) when it is not answered yet.
+fn yet(r: anytype, not_yet: *bool) !?@typeInfo(@TypeOf(r)).error_union.payload {
+    return r catch |e| {
+        if (@as(anyerror, e) == error.NotYet) {
+            not_yet.* = true;
+            return null;
+        }
+        return e;
     };
-    if (n + 1 < 4) {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("thread", cbor.cidv(st.threads[n]));
-        try m.put("body", .{ .bytes = bodies[n] });
-        try sk.keep(try sk.put(a, m.value()));
-        try sk.awaitThread(st.threads[n + 1]);
-        return sk.report("register: the await returned");
-    }
-    const issued = switch (try st.issue.signed(a, bodies)) {
-        .ok => |x| x,
-        .refused => |why| return sk.report(why),
-    };
-    const reg = Registration{ .username = st.issue.handle, .key = &st.issue.subject, .signature = "" };
-    const fact = try certificateFact(a, reg, st.issue.domain, st.messagebox, try base64(a, &st.issue.draw.serial), st.binding, issued, st.at, st.request);
-    _ = try sk.emitEvent(a, fact);
-    return registeredAnswer(a, fact);
 }
 
 // ---------------------------------------------------------------- issuing (BRC-52, as the instance)
@@ -595,26 +642,20 @@ pub const Issue = struct {
         return u;
     }
 
-    /// Whether `der` is the instance's signature over the preimage of copy `which` (0 the
-    /// resolver's, 1 the holder's): [2, "certificate signature"], the key ID, counterparty anyone,
-    /// verified against the certifier (the instance's identity key).
-    pub fn signs(self: Issue, a: Allocator, which: usize, der: []const u8) !bool {
-        const u = try self.unsigned(a);
-        return secp.verifyAnyoneKey(&self.certifier, 2, SIGNATURE_PROTOCOL, &u.key_id, if (which == 0) u.plain_preimage else u.holder_preimage, der);
-    }
-
-    /// Both copies from the four results (the two signatures, then the two encrypted field keys in
-    /// FIELD_NAMES order): each signature checked again; refused when one does not verify.
-    pub fn signed(self: Issue, a: Allocator, bodies: [4][]const u8) !union(enum) { ok: Issued, refused: []const u8 } {
-        const u = try self.unsigned(a);
-        for (0..2) |i| if (!try self.signs(a, i, bodies[i]))
+    /// Both copies from the four answers, each checked against the certifier (the instance's
+    /// identity key) as anyone checks a certificate (bsvz's Certificate.verify): refused when one
+    /// does not verify.
+    pub fn issued(self: Issue, a: Allocator, u: Unsigned, ans: Answers) !union(enum) { ok: Issued, refused: []const u8 } {
+        const plain = self.certificate(u.plain, ans.signatures[0].asSlice());
+        const held = self.certificate(u.holder, ans.signatures[1].asSlice());
+        for ([_]certs.Certificate{ plain, held }, 0..) |c, i| if (!try c.verify(a))
             return .{ .refused = try std.fmt.allocPrint(a, "register: the {s} copy's signature does not verify against the instance's key", .{if (i == 0) "resolver's" else "holder's"}) };
         var ring = cbor.MapBuilder.init(a);
-        for (FIELD_NAMES, 0..) |name, i| try ring.put(name, cbor.string(try base64(a, bodies[2 + i])));
+        for (FIELD_NAMES, ans.keyring) |name, k| try ring.put(name, cbor.string(try base64(a, k)));
         var holder = cbor.MapBuilder.init(a);
-        try holder.put("certificate", try certValue(a, self.certificate(u.holder, bodies[1])));
+        try holder.put("certificate", try certValue(a, held));
         try holder.put("keyringForSubject", ring.value());
-        return .{ .ok = .{ .certificate = try certValue(a, self.certificate(u.plain, bodies[0])), .holder = holder.value() } };
+        return .{ .ok = .{ .certificate = try certValue(a, plain), .holder = holder.value() } };
     }
 };
 
@@ -633,36 +674,19 @@ pub fn certValue(a: Allocator, c: certs.Certificate) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("type", cbor.string(HANDLE_TYPE));
     try m.put("serialNumber", cbor.string(try base64(a, &c.serial_number)));
-    try m.put("subject", cbor.string(try sk.hex(a, &c.subject)));
-    try m.put("certifier", cbor.string(try sk.hex(a, &c.certifier)));
+    try m.put("subject", cbor.string(try std.fmt.allocPrint(a, "{x}", .{c.subject[0..]})));
+    try m.put("certifier", cbor.string(try std.fmt.allocPrint(a, "{x}", .{c.certifier[0..]})));
     try m.put("revocationOutpoint", cbor.string(NO_REVOCATION));
     try m.put("fields", fs.value());
-    try m.put("signature", cbor.string(try sk.hex(a, c.signature orelse "")));
+    try m.put("signature", cbor.string(try std.fmt.allocPrint(a, "{x}", .{c.signature orelse ""})));
     return m.value();
 }
 
-/// A key operation's end as the issuing takes it: a signature (n 0, 1) must verify against the
-/// instance's key; an encrypted field key (n 2, 3) is the host's answer (it cannot be checked
-/// here: it is encrypted for the subject). A failed operation refuses.
-pub fn accept(a: Allocator, iss: Issue, n: usize, got: signer.Outcome) !union(enum) { ok: []const u8, refused: []const u8 } {
-    const what = [4][]const u8{ "the resolver's copy's signature", "the holder's copy's signature", "the domain field key's encryption", "the handle field key's encryption" };
-    switch (got) {
-        .failed => |why| return .{ .refused = try std.fmt.allocPrint(a, "register: {s} failed: {s}", .{ what[n], why }) },
-        .ok => |o| {
-            if (n < 2 and !try iss.signs(a, n, o.body))
-                return .{ .refused = try std.fmt.allocPrint(a, "register: {s} does not verify against the instance's key", .{what[n]}) };
-            if (o.body.len == 0) return .{ .refused = try std.fmt.allocPrint(a, "register: {s} answered nothing", .{what[n]}) };
-            return .{ .ok = o.body };
-        },
-    }
-}
-
-/// What the first step keeps: the issue (with its draw), the messagebox, the four threads, the
-/// binding fact, the request and the registration's time.
+/// What the first step keeps: the issue (with its draw), the messagebox, the binding fact, the
+/// request and the registration's time.
 pub const State = struct {
     issue: Issue,
     messagebox: []const u8,
-    threads: [4][]const u8,
     binding: []const u8,
     request: []const u8,
     at: i128,
@@ -675,8 +699,6 @@ pub fn stateValue(a: Allocator, s: State) !Value {
         keys[i] = .{ .bytes = try a.dupe(u8, &s.issue.draw.keys[i]) };
         ivs[i] = .{ .bytes = try a.dupe(u8, &s.issue.draw.ivs[i]) };
     }
-    var ts: [4]Value = undefined;
-    for (s.threads, 0..) |t, i| ts[i] = cbor.cidv(t);
     var m = cbor.MapBuilder.init(a);
     try m.put("handle", cbor.string(s.issue.handle));
     try m.put("domain", cbor.string(s.issue.domain));
@@ -686,7 +708,6 @@ pub fn stateValue(a: Allocator, s: State) !Value {
     try m.put("keys", .{ .array = try a.dupe(Value, &keys) });
     try m.put("ivs", .{ .array = try a.dupe(Value, &ivs) });
     try m.put("messagebox", cbor.string(s.messagebox));
-    try m.put("threads", .{ .array = try a.dupe(Value, &ts) });
     try m.put("binding", cbor.cidv(s.binding));
     try m.put("request", cbor.cidv(s.request));
     try m.put("at", cbor.int(s.at));
@@ -715,9 +736,6 @@ pub fn stateOf(a: Allocator, v: Value) !State {
     };
     const ks = try arr.of(v.get("keys"), 2);
     const is = try arr.of(v.get("ivs"), 2);
-    const ts = try arr.of(v.get("threads"), 4);
-    var threads: [4][]const u8 = undefined;
-    for (ts, 0..) |t, i| threads[i] = Value.cidOf(t) orelse return bad;
     return .{
         .issue = .{
             .handle = Value.str(v.get("handle")) orelse return bad,
@@ -727,7 +745,6 @@ pub fn stateOf(a: Allocator, v: Value) !State {
             .draw = .{ .serial = try arr.b32(v.get("serial") orelse return bad), .keys = .{ try arr.b32(ks[0]), try arr.b32(ks[1]) }, .ivs = .{ try arr.b32(is[0]), try arr.b32(is[1]) } },
         },
         .messagebox = Value.str(v.get("messagebox")) orelse return bad,
-        .threads = threads,
         .binding = Value.cidOf(v.get("binding")) orelse return bad,
         .request = Value.cidOf(v.get("request")) orelse return bad,
         .at = Value.intOf(v.get("at")) orelse return bad,
@@ -756,7 +773,7 @@ pub fn registeredAnswer(a: Allocator, c: Value) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("handle", c.get("handle"));
     try m.put("domain", c.get("domain"));
-    try m.put("identityKey", cbor.string(try sk.hex(a, Value.bytesOf(c.get("subject")) orelse "")));
+    try m.put("identityKey", cbor.string(try std.fmt.allocPrint(a, "{x}", .{Value.bytesOf(c.get("subject")) orelse ""})));
     try m.put("messagebox", c.get("messagebox"));
     try m.put("certificate", holder.get("certificate"));
     try m.put("keyringForSubject", holder.get("keyringForSubject"));
@@ -768,7 +785,7 @@ pub fn registeredAnswer(a: Allocator, c: Value) !Value {
 /// A signed profile record checked: the holder's signature over the DAG-CBOR bytes, a map whose
 /// `domain` is ours, `name` text, `avatar` 36 bytes.
 pub fn checkProfile(a: Allocator, subject: []const u8, bytes: []const u8, signature: []const u8, domain: []const u8) !?[]const u8 {
-    if (!secp.verifyAnyoneKey(subject, 1, PROFILE_PROTOCOL, PROFILE_KEY_ID, bytes, signature)) return "the signature does not verify for the handle's key";
+    if (!try anyoneSigned(a, subject, .{ .security_level = 1, .name = PROFILE_PROTOCOL }, PROFILE_KEY_ID, bytes, signature)) return "the signature does not verify for the handle's key";
     const p = cbor.decode(a, bytes) catch return "the record is not DAG-CBOR";
     if (p != .map) return "the record is not a map";
     if (!eql(u8, Value.str(p.get("domain")) orelse "", domain)) return try std.fmt.allocPrint(a, "the record's domain is not {s}", .{domain});
@@ -855,7 +872,7 @@ pub fn putProfileFields(a: Allocator, m: *cbor.MapBuilder, p: Value, subject: []
     const v = cbor.decode(a, bytes) catch return;
     var s = cbor.MapBuilder.init(a);
     try s.put("record", cbor.string(try base64(a, bytes)));
-    try s.put("signature", cbor.string(try sk.hex(a, Value.bytesOf(p.get("signature")) orelse "")));
+    try s.put("signature", cbor.string(try std.fmt.allocPrint(a, "{x}", .{Value.bytesOf(p.get("signature")) orelse ""})));
     const pid = try a.alloc(Value, 2);
     pid[0] = cbor.int(1);
     pid[1] = cbor.string(PROFILE_PROTOCOL);
@@ -891,7 +908,7 @@ pub fn resolution(a: Allocator, cfg: Config, handle: []const u8, domain: []const
     try m.put("metanetHandles", cbor.string(HANDLES_VERSION));
     try m.put("handle", cbor.string(handle));
     try m.put("domain", cbor.string(domain));
-    try m.put("identityKey", cbor.string(try sk.hex(a, subject)));
+    try m.put("identityKey", cbor.string(try std.fmt.allocPrint(a, "{x}", .{subject})));
     try m.put("certificate", c.get("certificate"));
     try m.put("messagebox", b.get("messagebox"));
     try m.put("ttl", cbor.int(RESOLUTION_TTL));
@@ -958,7 +975,7 @@ fn search(a: Allocator, arg: Value) !Value {
             const subject = Value.bytesOf(rec.get("subject")).?;
             var m = cbor.MapBuilder.init(a);
             try m.put("handle", cbor.string(h));
-            try m.put("identityKey", cbor.string(try sk.hex(a, subject)));
+            try m.put("identityKey", cbor.string(try std.fmt.allocPrint(a, "{x}", .{subject})));
             if (try latest(a, try profileName(a, h))) |p| try putProfileFields(a, &m, p, subject, cfg);
             try results.append(a, m.value());
         }
@@ -976,7 +993,7 @@ fn search(a: Allocator, arg: Value) !Value {
 pub fn identityOf(a: Allocator, in: Value) !?[]const u8 {
     const self: Value = in.get("self") orelse return null;
     const k = (try sk.keyOf(a, self.get("identity"))) orelse return null;
-    return if (secp.isKey(k)) k else null;
+    return if (sk.isKey(k)) k else null;
 }
 
 /// §5.1 (pure): the trust anchor — the instance's own key, the certificates' certifier — and the
@@ -987,7 +1004,7 @@ pub fn manifestAnswer(a: Allocator, cfg: Config, identity: ?[]const u8) !Value {
     try t.put("name", cbor.optStr(cfg.name));
     try t.put("note", cbor.optStr(cfg.note));
     try t.put("icon", cbor.optStr(cfg.icon));
-    try t.put("publicKey", cbor.string(try sk.hex(a, certifier)));
+    try t.put("publicKey", cbor.string(try std.fmt.allocPrint(a, "{x}", .{certifier})));
     var h = cbor.MapBuilder.init(a);
     try h.put("version", cbor.string(HANDLES_VERSION));
     try h.put("resolve", cbor.string(try concat(a, cfg.origin, RESOLVE_PATH)));
@@ -1376,46 +1393,14 @@ test "the manifest file: its rows, no role, the signer purposes it needs, nothin
     try testing.expectEqual(@as(usize, 4), seen);
 }
 
-// ---------------------------------------------------------------- issuing, natively: what the four key operations would answer
+// ---------------------------------------------------------------- issuing, natively: the four key operations
 
-const bz = chain.bsvz;
+const bz = bsvz;
 
 /// The instance of these tests: its private key (the host's, never the app's) and identity key.
 fn testInstance() !struct { priv: bz.primitives.ec.PrivateKey, identity: [33]u8 } {
     const priv = try bz.primitives.ec.PrivateKey.fromBytes([_]u8{0x42} ** 32);
     return .{ .priv = priv, .identity = (try priv.publicKey()).toCompressedSec1() };
-}
-
-/// What the host's wallet answers createSignature [2, "certificate signature"], key ID, counterparty
-/// anyone, over `data`: the DER signature of sha256(data) by the instance's anyone child.
-fn hostSigns(a: Allocator, priv: bz.primitives.ec.PrivateKey, key_id: []const u8, data: []const u8) ![]u8 {
-    const kd = bz.primitives.key_deriver.KeyDeriver.init(priv);
-    const child = try kd.derivePrivateKey(a, certs.signature_protocol, key_id, .{ .type_ = .anyone });
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
-    const der = try child.signDigest(digest);
-    return a.dupe(u8, der.bytes[0..der.len]);
-}
-
-/// What the host's wallet answers encrypt [2, "certificate field encryption"], key ID `name`,
-/// counterparty the subject (BRC-2).
-fn hostEncrypts(a: Allocator, priv: bz.primitives.ec.PrivateKey, subject: [33]u8, name: []const u8, plaintext: []const u8) ![]u8 {
-    const kd = bz.primitives.key_deriver.KeyDeriver.init(priv);
-    const cp = bz.primitives.key_deriver.Counterparty{ .type_ = .other, .public_key = try bz.primitives.ec.PublicKey.fromSec1(&subject) };
-    const mine = try kd.derivePrivateKey(a, certs.field_encryption_protocol, name, cp);
-    const theirs = try kd.derivePublicKey(a, certs.field_encryption_protocol, name, cp, false);
-    const shared = try mine.deriveSharedSecret(theirs);
-    return bz.primitives.symmetric.SymmetricKey.newFromBytes(shared.toCompressedSec1()[1..]).encrypt(a, plaintext);
-}
-
-/// The subject's side: the field key recovered from a keyring entry (as its wallet decrypts it).
-fn subjectDecrypts(a: Allocator, subject_priv: bz.primitives.ec.PrivateKey, certifier: [33]u8, name: []const u8, ring: []const u8) ![]u8 {
-    const kd = bz.primitives.key_deriver.KeyDeriver.init(subject_priv);
-    const cp = bz.primitives.key_deriver.Counterparty{ .type_ = .other, .public_key = try bz.primitives.ec.PublicKey.fromSec1(&certifier) };
-    const mine = try kd.derivePrivateKey(a, certs.field_encryption_protocol, name, cp);
-    const theirs = try kd.derivePublicKey(a, certs.field_encryption_protocol, name, cp, false);
-    const shared = try mine.deriveSharedSecret(theirs);
-    return bz.primitives.symmetric.SymmetricKey.newFromBytes(shared.toCompressedSec1()[1..]).decrypt(a, ring);
 }
 
 fn testIssue(a: Allocator, identity: [33]u8, subject: [33]u8) Issue {
@@ -1449,15 +1434,9 @@ test "a certificate the app issued verifies against the instance's identity key,
     const subject = (try subject_priv.publicKey()).toCompressedSec1();
     const iss = testIssue(a, inst.identity, subject);
     const u = try iss.unsigned(a);
-    // The four answers, as the host's wallet gives them.
-    const bodies = [4][]const u8{
-        try hostSigns(a, inst.priv, &u.key_id, u.plain_preimage),
-        try hostSigns(a, inst.priv, &u.key_id, u.holder_preimage),
-        try hostEncrypts(a, inst.priv, subject, FIELD_NAMES[0], &iss.draw.keys[0]),
-        try hostEncrypts(a, inst.priv, subject, FIELD_NAMES[1], &iss.draw.keys[1]),
-    };
-    for (0..4) |n| try testing.expectEqualSlices(u8, bodies[n], (try accept(a, iss, n, .{ .ok = .{ .body = bodies[n], .check = "verified" } })).ok);
-    const issued = (try iss.signed(a, bodies)).ok;
+    // The four key operations as the host's wallet answers them: the instance's ProtoWallet.
+    const ans = try keyWork(a, PW.init(inst.priv), iss, u);
+    const issued = (try iss.issued(a, u, ans)).ok;
     // Both copies verify (go-sdk's Certificate.Verify, as bsvz has it), certified by the instance.
     const plain = try certBack(a, issued.certificate);
     const held = try certBack(a, issued.holder.get("certificate").?);
@@ -1468,19 +1447,20 @@ test "a certificate the app issued verifies against the instance's identity key,
     try testing.expectEqualSlices(u8, &plain.serial_number, &held.serial_number);
     try testing.expectEqualStrings(NO_REVOCATION, Value.str(issued.certificate.get("revocationOutpoint")).?);
     try testing.expectEqualStrings(HANDLE_TYPE, Value.str(issued.certificate.get("type")).?);
-    // The resolver's copy carries the plaintext; the registrant recovers each field key from its
-    // keyring and decrypts the holder's copy.
+    // The resolver's copy carries the plaintext; the registrant's wallet recovers each field key
+    // from its keyring (decrypt, counterparty the certifier) and decrypts the holder's copy.
     const want = [2][]const u8{ "skein.nexus", "dave" };
     const ring = issued.holder.get("keyringForSubject").?;
+    const registrant = PW.init(subject_priv);
     for (FIELD_NAMES, want) |name, text| {
         try testing.expectEqualStrings(text, unbase64(a, Value.str(issued.certificate.get("fields").?.get(name)).?).?);
-        const key = try subjectDecrypts(a, subject_priv, inst.identity, name, unbase64(a, Value.str(ring.get(name)).?).?);
+        const key = try registrant.decrypt(a, .{ .protocol = certs.field_encryption_protocol, .key_id = name, .counterparty = .{ .type_ = .other, .public_key = try ec.PublicKey.fromSec1(&inst.identity) }, .ciphertext = unbase64(a, Value.str(ring.get(name)).?).? });
         const value = unbase64(a, Value.str(issued.holder.get("certificate").?.get("fields").?.get(name)).?).?;
         try testing.expectEqualStrings(text, try certs.decryptField(a, key[0..32].*, value));
     }
 }
 
-test "a failed key operation, or a signature that does not verify against the instance's key, never states a certificate" {
+test "a signature that does not verify against the instance's key never states a certificate" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1489,17 +1469,143 @@ test "a failed key operation, or a signature that does not verify against the in
     const subject = (try (try bz.primitives.ec.PrivateKey.fromBytes([_]u8{0x11} ** 32)).publicKey()).toCompressedSec1();
     const iss = testIssue(a, inst.identity, subject);
     const u = try iss.unsigned(a);
-    const good = try hostSigns(a, inst.priv, &u.key_id, u.plain_preimage);
-    // The wallet's error, or the kernel's verdict that the signature does not verify: refused.
-    try testing.expect(std.mem.indexOf(u8, (try accept(a, iss, 0, .{ .failed = "the signature does not verify" })).refused, "failed") != null);
-    try testing.expect(std.mem.indexOf(u8, (try accept(a, iss, 2, .{ .failed = "no wallet" })).refused, "the domain field key") != null);
-    // A signature by another key, or over the other copy: refused here too, whatever the check said.
-    const forged = try hostSigns(a, other, &u.key_id, u.plain_preimage);
-    try testing.expect(std.mem.indexOf(u8, (try accept(a, iss, 0, .{ .ok = .{ .body = forged, .check = "verified" } })).refused, "does not verify") != null);
-    try testing.expect(std.mem.indexOf(u8, (try accept(a, iss, 1, .{ .ok = .{ .body = good, .check = "verified" } })).refused, "holder's copy") != null);
-    // And when all four are in, each signature is checked again: no certificate from a bad one.
-    const bodies = [4][]const u8{ good, forged, "ring", "ring" };
-    try testing.expect(std.mem.indexOf(u8, (try iss.signed(a, bodies)).refused, "holder's copy's signature does not verify") != null);
+    const good = try keyWork(a, PW.init(inst.priv), iss, u);
+    // Another key's signatures: neither copy verifies.
+    try testing.expect(std.mem.indexOf(u8, (try iss.issued(a, u, try keyWork(a, PW.init(other), iss, u))).refused, "resolver's copy's signature does not verify") != null);
+    // The resolver's copy's signature on the holder's copy: refused.
+    var swapped = good;
+    swapped.signatures[1] = good.signatures[0];
+    try testing.expect(std.mem.indexOf(u8, (try iss.issued(a, u, swapped)).refused, "holder's copy's signature does not verify") != null);
+}
+
+// A step's records, facts and launches (the SDK's signer.KeyOpsOn over them), for the step tests.
+const Steps = struct {
+    var a: Allocator = undefined;
+    var records: std.ArrayList(struct { cid: []const u8, v: Value }) = .empty;
+    var facts: std.ArrayList(struct { name: []const u8, rec: Value }) = .empty;
+    var launches: std.ArrayList([]const u8) = .empty;
+
+    fn reset(arena: Allocator) void {
+        a = arena;
+        records = .empty;
+        facts = .empty;
+        launches = .empty;
+    }
+    fn put(v: Value) ![]const u8 {
+        const c = try cbor.cidOfValue(a, v);
+        try records.append(a, .{ .cid = c, .v = v });
+        return c;
+    }
+    pub fn get(_: Allocator, c: []const u8) !Value {
+        for (records.items) |r| if (eql(u8, r.cid, c)) return r.v;
+        return error.NotFound;
+    }
+    pub fn fact(_: Allocator, name: []const u8) !?Value {
+        var last: ?Value = null;
+        for (facts.items) |f| if (eql(u8, f.name, name)) {
+            last = f.rec;
+        };
+        return last;
+    }
+    pub fn launch(_: Allocator, frame: []const u8) ![]u8 {
+        try launches.append(a, frame);
+        var o = cbor.MapBuilder.init(a);
+        try o.put("kind", cbor.string("thread"));
+        try o.put("sign", .{ .bytes = frame });
+        try o.put("nonce", cbor.int(@as(i64, @intCast(launches.items.len))));
+        return @constCast(try put(o.value()));
+    }
+    /// The thread's update after step `seq`: the signing threads it launched.
+    fn update(seq: i64, launched: []const []const u8, prev: ?[]const u8) ![]const u8 {
+        var u = cbor.MapBuilder.init(a);
+        try u.put("seq", cbor.int(seq));
+        const l = try a.alloc(Value, launched.len);
+        for (launched, l) |t, *x| x.* = cbor.cidv(t);
+        try u.put("launched", .{ .array = l });
+        if (prev) |p| try u.put("prev", cbor.cidv(p));
+        return put(u.value());
+    }
+    /// The signing thread `t` ended with `frame` (its fact kernel/thread/<t>); its `resolved` entry.
+    fn ended(t: []const u8, frame: []const u8) !Value {
+        var res = cbor.MapBuilder.init(a);
+        try res.put("frame", .{ .bytes = frame });
+        try res.put("check", cbor.string("host"));
+        var u = cbor.MapBuilder.init(a);
+        try u.put("state", cbor.string("finished"));
+        try u.put("result", res.value());
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("update", cbor.cidv(try put(u.value())));
+        try facts.append(a, .{ .name = try std.mem.concat(a, u8, &.{ "kernel/thread/", try cid.format(a, t) }), .rec = rec.value() });
+        var r = cbor.MapBuilder.init(a);
+        try r.put("thread", cbor.cidv(t));
+        try r.put("state", cbor.string("finished"));
+        try r.put("result", res.value());
+        return r.value();
+    }
+    fn input(identity: [33]u8, tip: ?[]const u8, resolved: []const Value) !Value {
+        var self = cbor.MapBuilder.init(a);
+        try self.put("identity", .{ .bytes = try a.dupe(u8, &identity) });
+        var in = cbor.MapBuilder.init(a);
+        try in.put("self", self.value());
+        if (tip) |t| try in.put("tip", cbor.cidv(t));
+        try in.put("resolved", .{ .array = try a.dupe(Value, resolved) });
+        return in.value();
+    }
+};
+
+test "B \"onboard launches all four signing threads in step 1\": the first step launches four and awaits; a resumed step launches none; the answers make the certificate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    Steps.reset(a);
+    const inst = try testInstance();
+    const host = PW.init(inst.priv);
+    const subject = (try (try bz.primitives.ec.PrivateKey.fromBytes([_]u8{0x11} ** 32)).publicKey()).toCompressedSec1();
+    const iss = testIssue(a, inst.identity, subject);
+    const u = try iss.unsigned(a);
+    const W = bz.wallet.proto_wallet.ProtoWalletWith(signer.KeyOpsOn(Steps));
+    var pending: ?[]const u8 = null;
+    var failure: ?[]const u8 = null;
+    var pw: W = .{ .key_ops = .{ .a = a, .in = try Steps.input(inst.identity, null, &.{}), .pending = &pending, .failure = &failure } };
+
+    // Step 1: all four launched, NotYet.
+    try testing.expectError(error.NotYet, keyWork(a, pw, iss, u));
+    try testing.expectEqual(@as(usize, 4), Steps.launches.items.len);
+    var threads: [4][]const u8 = undefined;
+    for (&threads, 0..) |*t, i| t.* = Steps.records.items[i].cid; // each launch's origin
+    const ops = [4]signer.Op{ .create_signature, .create_signature, .encrypt, .encrypt };
+    for (Steps.launches.items, ops) |f, op| try testing.expectEqual(op, (try signer.decode(f)).op);
+    const up1 = try Steps.update(1, &threads, null);
+
+    // The host's answers, as its wallet gives them (the same operations on the instance's key).
+    const want = try keyWork(a, host, iss, u);
+    const bodies = [4][]const u8{ want.signatures[0].asSlice(), want.signatures[1].asSlice(), want.keyring[0], want.keyring[1] };
+
+    // Steps 2-4, each resumed by one thread: NotYet on a later one, nothing launched again.
+    var tip = up1;
+    for (0..3) |n| {
+        pw.key_ops.in = try Steps.input(inst.identity, tip, &.{try Steps.ended(threads[n], try signer.wire.okFrame(a, bodies[n]))});
+        try testing.expectError(error.NotYet, keyWork(a, pw, iss, u));
+        try testing.expectEqualSlices(u8, threads[3], pending.?);
+        try testing.expectEqual(@as(usize, 4), Steps.launches.items.len);
+        tip = try Steps.update(@intCast(n + 2), &.{}, tip);
+    }
+    // Step 5, resumed by the last: every answer (three from the threads' facts), the certificate.
+    pw.key_ops.in = try Steps.input(inst.identity, tip, &.{try Steps.ended(threads[3], try signer.wire.okFrame(a, bodies[3]))});
+    const ans = try keyWork(a, pw, iss, u);
+    try testing.expectEqual(@as(usize, 4), Steps.launches.items.len);
+    try testing.expect((try iss.issued(a, u, ans)) == .ok);
+
+    // A failed operation fails the issuing, with the wallet's message.
+    Steps.reset(a);
+    pw.key_ops.in = try Steps.input(inst.identity, null, &.{});
+    try testing.expectError(error.NotYet, keyWork(a, pw, iss, u));
+    var ts: [4][]const u8 = undefined;
+    for (&ts, 0..) |*t, i| t.* = Steps.records.items[i].cid;
+    const up = try Steps.update(1, &ts, null);
+    pw.key_ops.in = try Steps.input(inst.identity, up, &.{try Steps.ended(ts[0], try signer.wire.errorFrame(a, 1, "no wallet"))});
+    try testing.expectError(error.KeyOperationFailed, keyWork(a, pw, iss, u));
+    try testing.expectEqualStrings("no wallet", failure.?);
 }
 
 test "what the first step keeps comes back whole in a resumed step" {
@@ -1508,20 +1614,17 @@ test "what the first step keeps comes back whole in a resumed step" {
     const a = arena.allocator();
     const inst = try testInstance();
     const iss = testIssue(a, inst.identity, sk.unhex(a, vector_key).?[0..33].*);
-    var threads: [4][]const u8 = undefined;
-    for (&threads, 0..) |*t, i| t.* = try cbor.cidOfValue(a, cbor.int(i));
     const binding = try cbor.cidOfValue(a, cbor.string("binding"));
     const request = try cbor.cidOfValue(a, cbor.string("request"));
-    const st = try stateOf(a, try cbor.decode(a, try cbor.encode(a, try stateValue(a, .{ .issue = iss, .messagebox = "https://m", .threads = threads, .binding = binding, .request = request, .at = 9 }))));
+    const st = try stateOf(a, try cbor.decode(a, try cbor.encode(a, try stateValue(a, .{ .issue = iss, .messagebox = "https://m", .binding = binding, .request = request, .at = 9 }))));
     try testing.expectEqualStrings("dave", st.issue.handle);
     try testing.expectEqualSlices(u8, &iss.draw.serial, &st.issue.draw.serial);
     try testing.expectEqualSlices(u8, &iss.draw.keys[1], &st.issue.draw.keys[1]);
     try testing.expectEqualSlices(u8, &iss.draw.ivs[0], &st.issue.draw.ivs[0]);
     try testing.expectEqualSlices(u8, &iss.certifier, &st.issue.certifier);
-    for (threads, st.threads) |x, y| try testing.expectEqualSlices(u8, x, y);
     try testing.expectEqualSlices(u8, binding, st.binding);
     try testing.expectEqual(@as(i128, 9), st.at);
-    // The same draw gives the same copies: a replay that runs the step again states the same bytes.
+    // The same draw gives the same copies: a step that runs again asks the same key operations.
     const ua = try iss.unsigned(a);
     const ub = try st.issue.unsigned(a);
     try testing.expectEqualSlices(u8, ua.plain_preimage, ub.plain_preimage);
