@@ -1,5 +1,5 @@
 {
-  "install": ["../zig-out/dist/onboard", "../../wt-skein-signer-next"],
+  "install": ["../zig-out/dist/onboard", "../../wt-skein-signer-secp"],
   "routes": [
     { "kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign" },
     { "kind": "request", "path": "/account/register", "role": "user",
