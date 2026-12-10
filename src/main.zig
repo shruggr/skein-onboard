@@ -441,8 +441,8 @@ fn registerStart(f: *Register, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
         .at = in.at,
     };
     const reg = Registration{ .username = p.handle, .key = &f.issue.subject, .signature = "" };
-    try s.state(try handleFact(a, reg, cfg.domain, p.messagebox, try base64(a, &f.issue.draw.serial), in.at));
-    if (p.new_key) try s.state(try keyFact(a, reg, in.at));
+    _ = try s.state(try handleFact(a, reg, cfg.domain, p.messagebox, try base64(a, &f.issue.draw.serial), in.at));
+    if (p.new_key) _ = try s.state(try keyFact(a, reg, in.at));
     const u = try f.issue.unsigned(a);
     const qs = try keyRequests(&f.issue, &u);
     var ids: [4]sk.ThreadId = undefined;
@@ -487,7 +487,7 @@ fn registerFinish(f: *Register, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     };
     const reg = Registration{ .username = f.issue.handle, .key = &f.issue.subject, .signature = "" };
     const fact = try certificateFact(a, reg, f.issue.domain, f.messagebox, try base64(a, &f.issue.draw.serial), issued, f.at);
-    try s.state(fact);
+    _ = try s.state(fact);
     return s.done(try registeredAnswer(a, fact));
 }
 
@@ -745,7 +745,7 @@ fn profileStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     const pb = (try parseProfile(a, req.body)) orelse return sk.report("profile: the body is not the shape the check passed");
     const cfg = try config(s);
     const f = try profileFact(a, .{ .handle = p.handle, .subject = p.subject, .bytes = pb.bytes, .signature = pb.signature }, in.at);
-    try s.state(f);
+    _ = try s.state(f);
     var out = cbor.MapBuilder.init(a);
     try out.put("handle", cbor.string(p.handle));
     try putProfileFields(a, &out, f, p.subject, cfg);
