@@ -3,14 +3,16 @@
 The host's **BRC-169 server**, a [skein](https://github.com/shruggr/skein) app (skein `next`,
 event-first): it registers handles (`name@domain` → an identity key), keeps each holder's signed
 profile, and answers resolve, search and the manifest. Its storage is facts and nothing else; there is
-no head. Version **0.8.0**. The instance issues each handle's BRC-52 certificate itself, in the
-registration's own handler: its own identity key is the certifier (no host-side certifier, no role, no
-grant). The only thing it asks of the host is key work, through the signer app (skein-signer), each
-operation a signing thread the handler awaits.
+no head. Version **0.8.0**. A program of the step model (`sk.program`): the classes `register` and
+`profile`, the checks `registrable` and `profilable`, the reads `resolve`, `search` and `manifest`. The
+instance issues each handle's BRC-52 certificate itself, in the registration's own thread: its own
+identity key is the certifier (no host-side certifier, no role, no grant). The only thing it asks of the
+host is key work, through the signer app (skein-signer), each operation a signing thread the
+registration waits on.
 
 ## Rows
 
-| path | kind, role | checks | handler |
+| path | kind, role | checks | class or read |
 |---|---|---|---|
 | `/onboard/register` | request, `user` | `onboard.registrable` | `onboard.register` |
 | `/onboard/profile` | request, `user` | `onboard.profilable` | `onboard.profile` |
@@ -36,13 +38,13 @@ Per-deployment settings are `config.onboard` in
 
 | name | one per | fields |
 |---|---|---|
-| `onboard/handle/<h>` | issue | `{handle, domain, subject: bytes(33), messagebox, serialNumber, at, request: CID}` |
-| `onboard/key/<hex>` | key (its first registration) | `{handle, subject, at, request}` |
-| `onboard/certificate/<h>` | issue | `{handle, domain, subject, messagebox, serialNumber, binding: CID, certificate, holder: {certificate, keyringForSubject}, at, request}` |
-| `onboard/profile/<h>` | profile written | `{handle, subject, profile: bytes, signature: bytes, at, request}` |
+| `onboard/handle/<h>` | issue | `{handle, domain, subject: bytes(33), messagebox, serialNumber, at}` |
+| `onboard/key/<hex>` | key (its first registration) | `{handle, subject, at}` |
+| `onboard/certificate/<h>` | issue | `{handle, domain, subject, messagebox, serialNumber, binding: CID, certificate, holder: {certificate, keyringForSubject}, at}` |
+| `onboard/profile/<h>` | profile written | `{handle, subject, profile: bytes, signature: bytes, at}` |
 
-The serial number, the two field keys and their IVs are drawn from the kernel's randomness in the
-registration's first step (repeatable from the log) and kept in the thread's state across its awaits.
+The serial number, the two field keys and their IVs are drawn from the step's randomness in the
+registration's `start` (repeatable from the log) and carried in the thread's fields to `finish`.
 
 ## Registering
 
@@ -52,10 +54,11 @@ anyone, over `register <username>@<domain>`. `registrable` refuses, with nothing
 `{status: "error", code, description}`): 405 `ERR_METHOD`, 401 `ERR_UNSIGNED`, 400
 `ERR_INVALID_REGISTRATION`, 403 `ERR_IDENTITY_MISMATCH`, 401 `ERR_REGISTRATION_SIGNATURE`, 409
 `ERR_HANDLE_RESERVED` (`id`, `host`), 409 `ERR_KEY_HAS_HANDLE`, 409 `ERR_HANDLE_TAKEN`, 503
-`ERR_NO_MESSAGEBOX`. The commit lands only if the instance's head is still the one the check read, so of
-two registrations of one name racing, the second is checked again and refused.
+`ERR_NO_MESSAGEBOX`. The check's reads are the commit's conditions, so of two registrations of one name
+racing, the second is checked again and refused. A pass hands the check's decision on (`Passed`: the
+handle, the subject, the messagebox, whether the key is new); the class decides nothing again.
 
-The handler issues the certificate as the instance, in two copies: the resolver's (fields base64 of the
+The class `register` issues the certificate as the instance, in two copies: the resolver's (fields base64 of the
 plaintext) and the holder's (fields encrypted in the app with their field keys, AES-256-GCM; each field key
 encrypted for the subject: `keyringForSubject`), each the JSON shape `{type, serialNumber, subject,
 certifier, revocationOutpoint, fields: {handle, domain}, signature}` (keys hex; `revocationOutpoint` the
@@ -63,25 +66,28 @@ disabled `00…00.0`; `certifier` the instance's identity key, `self.identity`).
 code (`bsvz.auth.certificates`).
 
 The four key operations (createSignature of each copy under `[2, "certificate signature"]`, counterparty
-anyone; encrypt of each field key under `[2, "certificate field encryption"]`, key ID the field name,
-counterparty the registrant) are bsvz's ProtoWallet methods over signing threads (the SDK's
-`signer.ProtoWallet`): a method whose answer is not there yet launches its thread through the signer app
-(once) and fails "not yet"; resumed, the step calls the same methods again with the same arguments.
+anyone, over the copy's preimage digest; encrypt of each field key under `[2, "certificate field
+encryption"]`, key ID the field name, counterparty the registrant) are BRC-100 frames (`keyRequests`)
+launched as signing threads through the signer app.
 
-- First step: decided again, the draw made, the binding and the key's fact (first time) stated, the draw
-  kept; the four operations called, so all four signing threads are launched in this step; it awaits one.
-- Each later step is resumed by one operation's end and calls the four again: an answered one is read
-  from its signing thread (this step's `resolved`, else its `kernel/thread/<T>` fact), one not answered
-  yet is awaited, none is launched again. A failed operation fails the registration: no certificate is
-  stated.
-- The step with all four answered checks both copies against `self.identity` (bsvz's
-  `Certificate.verify`, as anyone checks it; an encrypted field key is the host's answer, encrypted for the
-  registrant, it cannot be checked here), states `onboard/certificate/<h>` and answers `{handle, domain,
-  identityKey, messagebox, certificate: <the holder's copy>, keyringForSubject}`.
+- `start`: the draw made, the binding and the key's fact (first time) stated, the four signing threads
+  launched; it waits on all four (`finish`), the draw and the binding's CID in its fields.
+- `finish` runs once all four are at rest, on their outcomes in order. A failed operation fails the
+  thread: no certificate is stated. Both copies are checked against `self.identity` (bsvz's
+  `Certificate.verify`, as anyone checks it; an encrypted field key is the host's answer, encrypted for
+  the registrant, it cannot be checked here); it states `onboard/certificate/<h>` and answers `{handle,
+  domain, identityKey, messagebox, certificate: <the holder's copy>, keyringForSubject}`.
 
 A key registering its own handle again gets a new certificate (a new serial, the handle's messagebox kept).
-If a registration fails after its first step, the binding stands with no certificate (resolve answers 503
+If a registration fails after its `start`, the binding stands with no certificate (resolve answers 503
 `unavailable`) until the key registers again.
+
+## Profiles
+
+`POST /account/profile` over a BRC-104 session, JSON `{handle, record (base64), signature (hex)}`, the
+record signed by the handle's key. `profilable` checks it against the handle's latest binding and passes
+the handle and subject; the class `profile` reads the record and signature again from its own request's
+body, states `onboard/profile/<h>` and answers.
 
 ## Reading
 
@@ -94,7 +100,7 @@ If a registration fails after its first step, the binding stands with no certifi
 
 ## Building
 
-Zig 0.16.0 (mise). The SDK is the local `../wt-skein-sdk-onekey` worktree (a path dependency while skein
+Zig 0.16.0 (mise). The SDK is the local `../wt-skein-sdk-next` worktree (a path dependency while skein
 `next` is local; it pins bsvz main with the certificate code). The image installs the signer app from the
 sibling `../wt-skein-signer-next` tree, as the Open Exchange images do.
 

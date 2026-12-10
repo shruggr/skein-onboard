@@ -5,45 +5,50 @@
 //!
 //! The rows (etc/app.json; the image puts the public paths at its root, image/etc/apps.json):
 //!
-//!   POST /onboard/register   request, role user, check onboard.registrable → step register
-//!   POST /onboard/profile    request, role user, check onboard.profilable → step profile
+//!   POST /onboard/register   request, role user, check onboard.registrable → class register
+//!   POST /onboard/profile    request, role user, check onboard.profilable → class profile
 //!   GET  /onboard/resolve    read, anyone → resolve       (BRC-169 §5.2, §5.3)
 //!   GET  /onboard/search     read, anyone → search        (BRC-169 §5.6, by handle prefix)
 //!   GET  /onboard/manifest.json  read, anyone → manifest  (BRC-169 §5.1: the instance's key)
 //!
 //! The facts (`<h>` a handle, a DNS label; `<hex>` an identity key in lower-case hex):
 //!
-//!   onboard/handle/<h>       one per issue: {handle, domain, subject, messagebox, serialNumber, at, request}
-//!   onboard/key/<hex>        the key's one handle, on its first registration: {handle, subject, at, request}
+//!   onboard/handle/<h>       one per issue: {handle, domain, subject, messagebox, serialNumber, at}
+//!   onboard/key/<hex>        the key's one handle, on its first registration: {handle, subject, at}
 //!   onboard/certificate/<h>  one per issue: {handle, domain, subject, messagebox, serialNumber, binding,
-//!                            certificate, holder: {certificate, keyringForSubject}, at, request}
-//!   onboard/profile/<h>      one per profile written: {handle, subject, profile, signature, at, request}
+//!                            certificate, holder: {certificate, keyringForSubject}, at}
+//!   onboard/profile/<h>      one per profile written: {handle, subject, profile, signature, at}
+//!
+//! A program of the step model (sk.program): the classes `register` and `profile`, the checks
+//! `registrable` and `profilable`, the reads `resolve`, `search` and `manifest`.
 //!
 //! A registration: `registrable` refuses (nothing written) a malformed body, a key other than the
 //! caller's, a registration signature that does not verify, a reserved name, a key holding another
-//! handle, a handle another key holds — as the row's check; the commit lands only if the instance's
-//! head is still the one the check read, so of two racing registrations of a name the second is
-//! checked again and refused. Its handler issues the certificate, both copies, AS THE INSTANCE (the
-//! certifier is the instance's identity key, `self.identity`), asking the host only for key work: four
-//! signing threads launched through the signer app (createSignature of each copy, encrypt of each
-//! field key for the registrant) and awaited one per step. The first step draws the serial number,
-//! the field keys and their IVs from the kernel's randomness, states the binding and the key's fact
-//! (first time) and keeps what it drew; each signature is checked against `self.identity` before it
-//! is kept; the last step states the certificate fact and answers the holder's copy. A failed key
-//! operation, or a signature that does not verify, states no certificate. The names onboard may ask
-//! the signer app under are in etc/app.json `calls` (level + protocol).
+//! handle, a handle another key holds — as the row's check, whose reads are the commit's conditions
+//! (of two racing registrations of a name the second is checked again and refused) — and hands its
+//! decision on (`Passed`), so the class decides nothing again. The class `register` issues the
+//! certificate, both copies, AS THE INSTANCE (the certifier is the instance's identity key,
+//! `self.identity`), asking the host only for key work. Its `start` draws the serial number, the
+//! field keys and their IVs from the step's randomness, states the binding and the key's fact (first
+//! time), launches the four key operations as signing threads through the signer app (createSignature
+//! of each copy, encrypt of each field key for the registrant) and waits on all four with its draw in
+//! its fields. Its `finish` runs once all four are at rest, on their outcomes in order: both copies
+//! are checked against `self.identity`, the certificate fact stated, the holder's copy answered. A
+//! failed key operation, or a signature that does not verify, fails the thread: no certificate. The
+//! names onboard may ask the signer app under are in etc/app.json `calls` (level + protocol).
 const std = @import("std");
 const cbor = @import("cbor");
 const cid = cbor.cidm;
 const sk = @import("sk");
 const app = @import("app");
-const check = @import("check");
 const dagjson = @import("dagjson");
 const signer = @import("signer");
 const bsvz = @import("bsvz");
 const certs = bsvz.auth.certificates;
 const ec = bsvz.primitives.ec;
+const kd = bsvz.primitives.key_deriver;
 const PW = bsvz.wallet.proto_wallet.ProtoWallet;
+const wire = signer.wire;
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -80,55 +85,15 @@ pub const ORDFS_CONTENT = "https://api.1sat.app/content";
 pub const RESERVED = [_][]const u8{ "id", "host" };
 
 pub fn main() u8 {
-    return sk.main(NAME, run);
+    return sk.program(spec);
 }
 
-fn run(a: Allocator) !void {
-    const in = try sk.input(a);
-    const f = route(in) orelse return sk.report("onboard runs register, profile as request steps; registrable, profilable as checks; resolve, search, manifest as read rows");
-    switch (f) {
-        .register => return sk.answer(a, try register(a, in)),
-        .profile => return sk.answer(a, try profileStep(a, in)),
-        .registrable => return sk.answer(a, try registrable(a, try callArg(a, in))),
-        .profilable => return sk.answer(a, try profilable(a, try callArg(a, in))),
-        .resolve => return sk.answer(a, try resolve(a, try callArg(a, in))),
-        .search => return sk.answer(a, try search(a, try callArg(a, in))),
-        .manifest => return sk.answer(a, try manifest(a, in)),
-    }
-}
-
-fn callArg(a: Allocator, in: Value) !Value {
-    return cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch sk.report("the argument is not dag-cbor");
-}
-
-pub const Fn = enum { register, profile, registrable, profilable, resolve, search, manifest };
-
-/// Which function an input is, and only the way the kernel runs it. Null: anything else.
-pub fn route(in: Value) ?Fn {
-    const kind = Value.str(in.get("kind")) orelse return null;
-    if (eql(u8, kind, "step")) {
-        const args = in.get("args") orelse return null;
-        const f = Value.str(args.get("fn")) orelse return null;
-        inline for (.{ Fn.register, Fn.profile }) |x| if (eql(u8, f, @tagName(x))) return x;
-        return null;
-    }
-    if (eql(u8, kind, "call")) {
-        const f = Value.str(in.get("fn")) orelse return null;
-        if (check.isCheck(in)) {
-            inline for (.{ Fn.registrable, Fn.profilable }) |x| if (eql(u8, f, @tagName(x))) return x;
-            return null;
-        }
-        if (flag(in, "read")) {
-            inline for (.{ Fn.resolve, Fn.search, Fn.manifest }) |x| if (eql(u8, f, @tagName(x))) return x;
-        }
-    }
-    return null;
-}
-
-fn flag(v: Value, key: []const u8) bool {
-    const x = v.get(key) orelse return false;
-    return x == .bool and x.bool;
-}
+/// The program: the two classes, their two checks, the three reads.
+pub const spec = .{
+    .classes = .{ .register = register, .profile = profile },
+    .checks = .{ .registrable = registrable, .profilable = profilable },
+    .reads = .{ .resolve = resolveRead, .search = searchRead, .manifest = manifestRead },
+};
 
 // ---------------------------------------------------------------- configuration
 
@@ -268,10 +233,6 @@ fn latest(a: Allocator, name: []const u8) !?Value {
     return rows.array[rows.array.len - 1].get("record");
 }
 
-fn at(in: Value) i128 {
-    return Value.intOf(in.get("at")) orelse 0;
-}
-
 // ---------------------------------------------------------------- answers
 
 /// A read's or a step's answer: `{status, type, body}`, the body JSON.
@@ -290,15 +251,6 @@ fn plainError(a: Allocator, status: u16, message: []const u8) !Value {
     return jsonAnswer(a, status, m.value());
 }
 
-/// `{status: "error", code, description}`: a step's refusal, in the shape the host gives a check's.
-fn errorAnswer(a: Allocator, r: Refuse) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("status", cbor.string("error"));
-    try m.put("code", cbor.string(r.code));
-    try m.put("description", cbor.string(r.reason));
-    return jsonAnswer(a, r.status, m.value());
-}
-
 /// §5.3: an error answer.
 fn resolutionError(a: Allocator, status: u16, code: []const u8, message: []const u8) !Value {
     var e = cbor.MapBuilder.init(a);
@@ -310,21 +262,15 @@ fn resolutionError(a: Allocator, status: u16, code: []const u8, message: []const
     return jsonAnswer(a, status, m.value());
 }
 
-/// A refusal: a check's `{reject}`, or a step's answer.
+/// A check's refusal.
 pub const Refuse = struct { status: u16, code: []const u8, reason: []const u8 };
 
-fn rejectOf(a: Allocator, r: Refuse) !Value {
-    return check.reject(a, r.status, r.code, r.reason);
+fn refuseOf(r: Refuse) sk.Verdict {
+    return .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } };
 }
 
-fn principalOf(arg: Value) ?[]const u8 {
-    return check.principal(arg) orelse Value.bytesOf(arg.get("caller"));
-}
-
-// ---------------------------------------------------------------- the request's body
-
-fn isPost(x: Value) bool {
-    return eql(u8, Value.str(x.get("method")) orelse "", "POST");
+fn isPost(method: []const u8) bool {
+    return eql(u8, method, "POST");
 }
 
 // ---------------------------------------------------------------- register
@@ -375,13 +321,13 @@ fn isIdentity(s: []const u8) bool {
 }
 
 /// The registration as `registrable` decides it, over the latest `onboard/key/<hex>` (`key_rec`) and
-/// `onboard/handle/<h>` (`bind_rec`) facts — pure, the check's and the step's.
+/// `onboard/handle/<h>` (`bind_rec`) facts — pure.
 pub const RegDecision = union(enum) { ok: Registration, refused: Refuse };
 
-pub fn registration(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config, key_rec: ?Value, bind_rec: ?Value) !RegDecision {
-    if (!isPost(x)) return .{ .refused = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST {username, identityKey, signature}" } };
-    const caller = principal orelse return .{ .refused = .{ .status = 401, .code = "ERR_UNSIGNED", .reason = "registration needs a BRC-104 session: the registrant is its identity" } };
-    const reg = switch (try parseRegistration(a, Value.bytesOf(x.get("body")) orelse "")) {
+pub fn registration(a: Allocator, method: []const u8, body: []const u8, sender: ?[]const u8, cfg: Config, key_rec: ?Value, bind_rec: ?Value) !RegDecision {
+    if (!isPost(method)) return .{ .refused = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST {username, identityKey, signature}" } };
+    const caller = sender orelse return .{ .refused = .{ .status = 401, .code = "ERR_UNSIGNED", .reason = "registration needs a BRC-104 session: the registrant is its identity" } };
+    const reg = switch (try parseRegistration(a, body)) {
         .ok => |r| r,
         .fail => |f| return .{ .refused = f },
     };
@@ -399,34 +345,41 @@ pub fn registration(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config,
 }
 
 /// The username a registration body names, for its fact reads (null: not one; the decision says why).
-fn usernameOf(a: Allocator, x: Value) !?Registration {
-    return switch (try parseRegistration(a, Value.bytesOf(x.get("body")) orelse "")) {
+fn usernameOf(a: Allocator, body: []const u8) !?Registration {
+    return switch (try parseRegistration(a, body)) {
         .ok => |r| r,
         .fail => null,
     };
 }
 
-/// The decision with its two latest reads.
-fn decideRegistration(a: Allocator, x: Value, principal: ?[]const u8, cfg: Config) !RegDecision {
+/// What `registrable` hands on (its decision, so `start` decides nothing again).
+pub const Passed = struct { handle: []const u8, subject: [33]u8, messagebox: []const u8, new_key: bool };
+
+/// `registrable`: the register row's check, over the latest key and handle facts (the commit's
+/// conditions); its pass is its decision.
+fn registrable(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
+    const a = c.a;
+    const cfg = try config(a);
+    const sender: ?[]const u8 = if (in.sender) |*s| &s.key else null;
     var key_rec: ?Value = null;
     var bind_rec: ?Value = null;
-    if (try usernameOf(a, x)) |r| {
+    if (try usernameOf(a, in.body)) |r| {
         key_rec = try latest(a, try keyName(a, r.key));
         bind_rec = try latest(a, try handleName(a, r.username));
     }
-    return registration(a, x, principal, cfg, key_rec, bind_rec);
-}
-
-/// `registrable`: the register row's check.
-fn registrable(a: Allocator, arg: Value) !Value {
-    return switch (try decideRegistration(a, arg, principalOf(arg), try config(a))) {
-        .ok => check.pass(a, .{}),
-        .refused => |r| rejectOf(a, r),
+    return switch (try registration(a, in.method, in.body, sender, cfg, key_rec, bind_rec)) {
+        .ok => |r| .{ .pass = try sk.fields.toValue(a, Passed{
+            .handle = r.username,
+            .subject = r.key[0..33].*,
+            .messagebox = messageboxFor(cfg, bind_rec) orelse "",
+            .new_key = key_rec == null,
+        }) },
+        .refused => |r| refuseOf(r),
     };
 }
 
 /// The binding fact.
-pub fn handleFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, when: i128, request: []const u8) !Value {
+pub fn handleFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, when: i128) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(try handleName(a, reg.username)));
     try m.put("handle", cbor.string(reg.username));
@@ -435,17 +388,15 @@ pub fn handleFact(a: Allocator, reg: Registration, domain: []const u8, messagebo
     try m.put("messagebox", cbor.string(messagebox));
     try m.put("serialNumber", cbor.string(serial));
     try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
     return m.value();
 }
 
-pub fn keyFact(a: Allocator, reg: Registration, when: i128, request: []const u8) !Value {
+pub fn keyFact(a: Allocator, reg: Registration, when: i128) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(try keyName(a, reg.key)));
     try m.put("handle", cbor.string(reg.username));
     try m.put("subject", .{ .bytes = reg.key });
     try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
     return m.value();
 }
 
@@ -461,109 +412,102 @@ pub fn messageboxFor(cfg: Config, bind_rec: ?Value) ?[]const u8 {
 /// revocationOutpoint, fields, signature}`, the keys and the signature hex.
 pub const Issued = struct { certificate: Value, holder: Value };
 
-/// `register`: the request's handler thread. Its first step decides again (as the check decided it
-/// at this same head), draws the serial number, the two field keys and their IVs from the step's
-/// randomness, states the binding and the key's fact (first time) and keeps what it drew. Every step
-/// then calls the four key operations (`keyWork`) through bsvz's ProtoWallet over signing threads
-/// (the SDK's `signer.ProtoWallet`): in the first step each launches its signing thread and the step
-/// awaits; a resumed step calls them again with the same arguments, each answered from its thread
-/// or still awaited, none launched again. Any failure fails the thread (nothing more is stated);
-/// with all four answered, both copies are checked against the instance's key (bsvz's
-/// Certificate.verify), the certificate is stated and the holder's copy answered.
-fn register(a: Allocator, in: Value) !Value {
-    var pending: ?[]const u8 = null;
-    var failure: ?[]const u8 = null;
-    const pw: signer.ProtoWallet = .{ .key_ops = .{ .a = a, .in = in, .pending = &pending, .failure = &failure } };
-    const identity = (pw.getPublicKey(a, .{ .identity_key = true }) catch |e| return if (e == error.NoIdentity) sk.report("register: no identity key in the input (self.identity)") else e).toCompressedSec1();
-    const st: State = if (in.get("tip") == null) switch (try registerFirst(a, in, identity)) {
-        .ok => |x| x,
-        .answer => |v| return v,
-    } else blk: {
-        const tip = Value.cidOf(in.get("tip")) orelse return sk.report("register: a resumed step with no tip");
-        const kept = try sk.kept(a, tip);
-        if (kept.len == 0) return sk.report("register: a resumed step with nothing kept");
-        const x = try stateOf(a, try sk.get(a, kept[0]));
-        if (!eql(u8, &identity, &x.issue.certifier)) return sk.report("register: the instance's identity is not the one the registration began with");
-        break :blk x;
+/// `register`'s fields: what `start` drew and stated, for `finish`.
+pub const Register = struct { issue: Issue, messagebox: []const u8, binding: []const u8, at: i64 };
+
+/// The class `register`: the request's thread. `start` on the request, `finish` on the four key
+/// operations' outcomes.
+pub const register = sk.Class(Register, .{ .start = registerStart, .finish = registerFinish });
+
+/// The first step: the draw, the binding and the key's fact, the four key operations launched.
+fn registerStart(f: *Register, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const a = s.a;
+    const req = switch (in.kind) {
+        .request => |r| r,
+        else => return sk.report("register: a request row's class"),
     };
-    const u = try st.issue.unsigned(a);
-    const ans = keyWork(a, pw, st.issue, u) catch |e| switch (e) {
-        error.NotYet => {
-            try sk.awaitThread(pending.?);
-            return sk.report("register: the await returned");
-        },
-        error.KeyOperationFailed => return sk.report(try std.fmt.allocPrint(a, "register: a key operation failed: {s}", .{failure orelse ""})),
-        else => return e,
+    if (req.passed.len < 1 or req.passed[0] == null) return sk.report("register: the check onboard.registrable handed on nothing");
+    const p = try sk.fields.fromValue(Passed, a, req.passed[0].?);
+    const identity = s.self.identity orelse return sk.report("register: no identity key (self.identity)");
+    const cfg = try config(a);
+    var b: [32 * 5]u8 = undefined;
+    s.random(&b);
+    f.* = .{
+        .issue = .{ .handle = p.handle, .domain = cfg.domain, .subject = p.subject, .certifier = identity, .draw = drawOf(b) },
+        .messagebox = p.messagebox,
+        .binding = "",
+        .at = in.at,
     };
-    const issued = switch (try st.issue.issued(a, u, ans)) {
+    const reg = Registration{ .username = p.handle, .key = &f.issue.subject, .signature = "" };
+    f.binding = try sk.emitEvent(a, try handleFact(a, reg, cfg.domain, p.messagebox, try base64(a, &f.issue.draw.serial), in.at));
+    if (p.new_key) _ = try sk.emitEvent(a, try keyFact(a, reg, in.at));
+    const u = try f.issue.unsigned(a);
+    const qs = try keyRequests(&f.issue, &u);
+    var ids: [4]sk.ThreadId = undefined;
+    for (qs, &ids) |q, *id| id.* = try signer.launch(a, try signer.encode(a, q));
+    return s.wait(&ids, "finish");
+}
+
+/// The four key operations (BRC-100 15, 15, 11, 11), in the order `finish` reads their outcomes:
+/// createSignature [2, "certificate signature"], key ID the issue's, counterparty anyone, over each
+/// copy's preimage digest; encrypt [2, "certificate field encryption"], key ID the field's name,
+/// counterparty the subject, each field key.
+pub fn keyRequests(iss: *const Issue, u: *const Issue.Unsigned) ![4]signer.Request {
+    const sig: kd.Protocol = .{ .security_level = 2, .name = SIGNATURE_PROTOCOL };
+    const enc: kd.Protocol = .{ .security_level = 2, .name = FIELD_PROTOCOL };
+    const anyone: kd.Counterparty = .{ .type_ = .anyone, .public_key = null };
+    const subject: kd.Counterparty = .{ .type_ = .other, .public_key = try ec.PublicKey.fromSec1(&iss.subject) };
+    var d: [2][32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(u.plain_preimage, &d[0], .{});
+    std.crypto.hash.sha2.Sha256.hash(u.holder_preimage, &d[1], .{});
+    return .{
+        wire.signDigest(sig, &u.key_id, anyone, d[0]),
+        wire.signDigest(sig, &u.key_id, anyone, d[1]),
+        wire.withData(.encrypt, enc, FIELD_NAMES[0], subject, &iss.draw.keys[0]),
+        wire.withData(.encrypt, enc, FIELD_NAMES[1], subject, &iss.draw.keys[1]),
+    };
+}
+
+/// The continuation: the four outcomes in order; both copies checked against the instance's key
+/// (Issue.issued: bsvz Certificate.verify), the certificate stated, the holder's copy answered.
+fn registerFinish(f: *Register, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const a = s.a;
+    const outs = switch (in.kind) {
+        .continuation => |c| c.outcomes,
+        else => return sk.report("register: finish runs on the four key operations' outcomes"),
+    };
+    const identity = s.self.identity orelse return sk.report("register: no identity key (self.identity)");
+    if (!eql(u8, &identity, &f.issue.certifier)) return sk.report("register: the instance's identity is not the one the registration began with");
+    const u = try f.issue.unsigned(a);
+    const issued = switch (try f.issue.issued(a, u, try answersOf(a, outs))) {
         .ok => |x| x,
         .refused => |why| return sk.report(why),
     };
-    const reg = Registration{ .username = st.issue.handle, .key = &st.issue.subject, .signature = "" };
-    const fact = try certificateFact(a, reg, st.issue.domain, st.messagebox, try base64(a, &st.issue.draw.serial), st.binding, issued, st.at, st.request);
+    const reg = Registration{ .username = f.issue.handle, .key = &f.issue.subject, .signature = "" };
+    const fact = try certificateFact(a, reg, f.issue.domain, f.messagebox, try base64(a, &f.issue.draw.serial), f.binding, issued, f.at);
     _ = try sk.emitEvent(a, fact);
-    return registeredAnswer(a, fact);
-}
-
-/// The first step: the decision, the draw, the binding and the key's fact, what is kept.
-fn registerFirst(a: Allocator, in: Value, identity: [33]u8) !union(enum) { ok: State, answer: Value } {
-    const args = in.get("args") orelse return sk.report("no args");
-    const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
-    const cfg = try config(a);
-    const caller = Value.bytesOf(args.get("caller"));
-    const r = try usernameOf(a, args);
-    const key_rec: ?Value = if (r) |x| try latest(a, try keyName(a, x.key)) else null;
-    const bind_rec: ?Value = if (r) |x| try latest(a, try handleName(a, x.username)) else null;
-    const reg = switch (try registration(a, args, caller, cfg, key_rec, bind_rec)) {
-        .ok => |x| x,
-        // Cannot be after the check at this same head; answered as the check would refuse it.
-        .refused => |x| return .{ .answer = try errorAnswer(a, x) },
-    };
-    const d = try drawFor();
-    const iss = Issue{ .handle = reg.username, .domain = cfg.domain, .subject = reg.key[0..33].*, .certifier = identity, .draw = d };
-    const mb = messageboxFor(cfg, bind_rec) orelse "";
-    const when = at(in);
-    const binding = try sk.emitEvent(a, try handleFact(a, reg, cfg.domain, mb, try base64(a, &d.serial), when, request));
-    if (key_rec == null) _ = try sk.emitEvent(a, try keyFact(a, reg, when, request));
-    const st: State = .{ .issue = iss, .messagebox = mb, .binding = binding, .request = request, .at = when };
-    try sk.keep(try sk.put(a, try stateValue(a, st)));
-    return .{ .ok = st };
+    return s.done(try registeredAnswer(a, fact));
 }
 
 /// The four key operations' answers: the two copies' signatures (the resolver's, the holder's), and
 /// each field key encrypted for the subject (FIELD_NAMES order).
 pub const Answers = struct { signatures: [2]bsvz.crypto.DerSignature, keyring: [2][]const u8 };
 
-/// The four key operations for `iss` through `pw` (bsvz's ProtoWallet; in a step the SDK's
-/// `signer.ProtoWallet`): createSignature [2, "certificate signature"], the key ID, counterparty
-/// anyone, over each copy's preimage; encrypt [2, "certificate field encryption"], key ID the
-/// field's name, counterparty the subject, each field key. All four are called, so in one step each
-/// not answered yet is launched (once); `error.NotYet` when any is not answered yet.
-pub fn keyWork(a: Allocator, pw: anytype, iss: Issue, u: Issue.Unsigned) !Answers {
-    var out: Answers = undefined;
-    var not_yet = false;
-    const preimages = [2][]const u8{ u.plain_preimage, u.holder_preimage };
-    for (preimages, 0..) |data, i|
-        if (try yet(pw.createSignature(a, .{ .protocol = .{ .security_level = 2, .name = SIGNATURE_PROTOCOL }, .key_id = &u.key_id, .data = data }), &not_yet)) |sig| {
-            out.signatures[i] = sig;
-        };
-    const subject: bsvz.primitives.key_deriver.Counterparty = .{ .type_ = .other, .public_key = try ec.PublicKey.fromSec1(&iss.subject) };
-    for (FIELD_NAMES, 0..) |name, i|
-        if (try yet(pw.encrypt(a, .{ .protocol = .{ .security_level = 2, .name = FIELD_PROTOCOL }, .key_id = name, .counterparty = subject, .plaintext = &iss.draw.keys[i] }), &not_yet)) |ring| {
-            out.keyring[i] = ring;
-        };
-    if (not_yet) return error.NotYet;
-    return out;
+/// The four outcomes, in keyRequests' order, as answers; a failed one fails the thread with the
+/// wallet's message.
+pub fn answersOf(a: Allocator, outs: []const sk.Outcome) !Answers {
+    if (outs.len != 4) return sk.report("register: want four outcomes");
+    var ans: Answers = undefined;
+    for (0..2) |i| ans.signatures[i] = wire.signatureOf(try keyBody(a, outs[i])) catch return sk.report("register: a signature answer is not a DER signature");
+    for (0..2) |i| ans.keyring[i] = try keyBody(a, outs[2 + i]);
+    return ans;
 }
 
-/// A key operation's result, or null (and `not_yet` set) when it is not answered yet.
-fn yet(r: anytype, not_yet: *bool) !?@typeInfo(@TypeOf(r)).error_union.payload {
-    return r catch |e| {
-        if (@as(anyerror, e) == error.NotYet) {
-            not_yet.* = true;
-            return null;
-        }
-        return e;
+/// A key operation's answer bytes, or the thread fails with the wallet's message.
+fn keyBody(a: Allocator, o: sk.Outcome) ![]const u8 {
+    return switch (signer.outcome(o)) {
+        .ok => |x| x.body,
+        .failed => |m| sk.report(try std.fmt.allocPrint(a, "register: a key operation failed: {s}", .{m})),
     };
 }
 
@@ -576,15 +520,9 @@ pub const FIELD_PROTOCOL = "certificate field encryption";
 pub const FIELD_NAMES = [2][]const u8{ "domain", "handle" };
 
 /// What a registration draws from its first step's randomness (the kernel's, repeatable from the
-/// log): the serial number, and for each field its key and IV. Kept across the awaits, never drawn
-/// again.
+/// log): the serial number, and for each field its key and IV. Carried in the thread's fields to
+/// `finish`, never drawn again.
 pub const Draw = struct { serial: [32]u8, keys: [2][32]u8, ivs: [2][32]u8 };
-
-fn drawFor() !Draw {
-    var b: [32 * 5]u8 = undefined;
-    sk.io().randomSecure(&b) catch return sk.report("register: the step's randomness is not available");
-    return drawOf(b);
-}
 
 pub fn drawOf(b: [32 * 5]u8) Draw {
     return .{ .serial = b[0..32].*, .keys = .{ b[32..64].*, b[64..96].* }, .ivs = .{ b[96..128].*, b[128..160].* } };
@@ -682,76 +620,7 @@ pub fn certValue(a: Allocator, c: certs.Certificate) !Value {
     return m.value();
 }
 
-/// What the first step keeps: the issue (with its draw), the messagebox, the binding fact, the
-/// request and the registration's time.
-pub const State = struct {
-    issue: Issue,
-    messagebox: []const u8,
-    binding: []const u8,
-    request: []const u8,
-    at: i128,
-};
-
-pub fn stateValue(a: Allocator, s: State) !Value {
-    var keys: [2]Value = undefined;
-    var ivs: [2]Value = undefined;
-    for (0..2) |i| {
-        keys[i] = .{ .bytes = try a.dupe(u8, &s.issue.draw.keys[i]) };
-        ivs[i] = .{ .bytes = try a.dupe(u8, &s.issue.draw.ivs[i]) };
-    }
-    var m = cbor.MapBuilder.init(a);
-    try m.put("handle", cbor.string(s.issue.handle));
-    try m.put("domain", cbor.string(s.issue.domain));
-    try m.put("subject", .{ .bytes = try a.dupe(u8, &s.issue.subject) });
-    try m.put("certifier", .{ .bytes = try a.dupe(u8, &s.issue.certifier) });
-    try m.put("serial", .{ .bytes = try a.dupe(u8, &s.issue.draw.serial) });
-    try m.put("keys", .{ .array = try a.dupe(Value, &keys) });
-    try m.put("ivs", .{ .array = try a.dupe(Value, &ivs) });
-    try m.put("messagebox", cbor.string(s.messagebox));
-    try m.put("binding", cbor.cidv(s.binding));
-    try m.put("request", cbor.cidv(s.request));
-    try m.put("at", cbor.int(s.at));
-    return m.value();
-}
-
-pub fn stateOf(a: Allocator, v: Value) !State {
-    _ = a;
-    const bad = error.BadState;
-    const arr = struct {
-        fn of(x: ?Value, n: usize) ![]const Value {
-            const y = x orelse return error.BadState;
-            if (y != .array or y.array.len != n) return error.BadState;
-            return y.array;
-        }
-        fn b32(x: Value) ![32]u8 {
-            const b = Value.bytesOf(x) orelse return error.BadState;
-            if (b.len != 32) return error.BadState;
-            return b[0..32].*;
-        }
-        fn b33(x: ?Value) ![33]u8 {
-            const b = Value.bytesOf(x) orelse return error.BadState;
-            if (b.len != 33) return error.BadState;
-            return b[0..33].*;
-        }
-    };
-    const ks = try arr.of(v.get("keys"), 2);
-    const is = try arr.of(v.get("ivs"), 2);
-    return .{
-        .issue = .{
-            .handle = Value.str(v.get("handle")) orelse return bad,
-            .domain = Value.str(v.get("domain")) orelse return bad,
-            .subject = try arr.b33(v.get("subject")),
-            .certifier = try arr.b33(v.get("certifier")),
-            .draw = .{ .serial = try arr.b32(v.get("serial") orelse return bad), .keys = .{ try arr.b32(ks[0]), try arr.b32(ks[1]) }, .ivs = .{ try arr.b32(is[0]), try arr.b32(is[1]) } },
-        },
-        .messagebox = Value.str(v.get("messagebox")) orelse return bad,
-        .binding = Value.cidOf(v.get("binding")) orelse return bad,
-        .request = Value.cidOf(v.get("request")) orelse return bad,
-        .at = Value.intOf(v.get("at")) orelse return bad,
-    };
-}
-
-pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, binding: []const u8, issued: Issued, when: i128, request: []const u8) !Value {
+pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, binding: []const u8, issued: Issued, when: i128) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(try certificateName(a, reg.username)));
     try m.put("handle", cbor.string(reg.username));
@@ -763,7 +632,6 @@ pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, mess
     try m.put("certificate", issued.certificate);
     try m.put("holder", issued.holder);
     try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
     return m.value();
 }
 
@@ -796,9 +664,23 @@ pub fn checkProfile(a: Allocator, subject: []const u8, bytes: []const u8, signat
 
 pub const Profile = struct { handle: []const u8, subject: []const u8, bytes: []const u8, signature: []const u8 };
 
+/// A profile body {handle, record (base64), signature (hex)} read: the handle lower-cased, the
+/// record's bytes and the DER signature; null when it is not that shape.
+pub const ProfileBody = struct { handle: []const u8, bytes: []const u8, signature: []const u8 };
+
+pub fn parseProfile(a: Allocator, body: []const u8) !?ProfileBody {
+    const b = dagjson.decode(a, body) catch return null;
+    if (b != .map) return null;
+    const handle = try std.ascii.allocLowerString(a, Value.str(b.get("handle")) orelse "");
+    const bytes = unbase64(a, Value.str(b.get("record")) orelse "") orelse return null;
+    const sig = Value.str(b.get("signature")) orelse "";
+    if (!isHex(sig) or bytes.len == 0) return null;
+    return .{ .handle = handle, .bytes = bytes, .signature = sk.unhex(a, sig).? };
+}
+
 /// The handle a profile body names (lower-cased), or null.
-fn profileHandle(a: Allocator, x: Value) !?[]const u8 {
-    const b = dagjson.decode(a, Value.bytesOf(x.get("body")) orelse "") catch return null;
+fn profileHandle(a: Allocator, body: []const u8) !?[]const u8 {
+    const b = dagjson.decode(a, body) catch return null;
     if (b != .map) return null;
     const h = try std.ascii.allocLowerString(a, Value.str(b.get("handle")) orelse "");
     return if (isLabel(h)) h else null;
@@ -807,36 +689,32 @@ fn profileHandle(a: Allocator, x: Value) !?[]const u8 {
 /// The profile request as `profilable` decides it (pure), over the handle's latest binding.
 pub const ProfileDecision = union(enum) { ok: Profile, refused: Refuse };
 
-pub fn profileDecision(a: Allocator, x: Value, cfg: Config, bind_rec: ?Value) !ProfileDecision {
-    const want: Refuse = .{ .status = 400, .code = "ERR_INVALID_PROFILE", .reason = "want {handle, record (base64), signature (hex)}" };
-    if (!isPost(x)) return .{ .refused = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST {handle, record, signature}" } };
-    const b = dagjson.decode(a, Value.bytesOf(x.get("body")) orelse "") catch return .{ .refused = .{ .status = 400, .code = "ERR_INVALID_PROFILE", .reason = "the body is not JSON" } };
-    if (b != .map) return .{ .refused = want };
-    const handle = try std.ascii.allocLowerString(a, Value.str(b.get("handle")) orelse "");
-    const bytes = unbase64(a, Value.str(b.get("record")) orelse "") orelse return .{ .refused = want };
-    const sig = Value.str(b.get("signature")) orelse "";
-    if (!isHex(sig) or bytes.len == 0) return .{ .refused = want };
-    const bind = bind_rec orelse return .{ .refused = .{ .status = 404, .code = "ERR_NO_HANDLE", .reason = try std.fmt.allocPrint(a, "no handle {s}@{s} here", .{ handle, cfg.domain }) } };
+pub fn profileDecision(a: Allocator, method: []const u8, body: []const u8, cfg: Config, bind_rec: ?Value) !ProfileDecision {
+    if (!isPost(method)) return .{ .refused = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST {handle, record, signature}" } };
+    _ = dagjson.decode(a, body) catch return .{ .refused = .{ .status = 400, .code = "ERR_INVALID_PROFILE", .reason = "the body is not JSON" } };
+    const pb = (try parseProfile(a, body)) orelse return .{ .refused = .{ .status = 400, .code = "ERR_INVALID_PROFILE", .reason = "want {handle, record (base64), signature (hex)}" } };
+    const bind = bind_rec orelse return .{ .refused = .{ .status = 404, .code = "ERR_NO_HANDLE", .reason = try std.fmt.allocPrint(a, "no handle {s}@{s} here", .{ pb.handle, cfg.domain }) } };
     const subject = Value.bytesOf(bind.get("subject")) orelse "";
-    const der = sk.unhex(a, sig).?;
-    if (try checkProfile(a, subject, bytes, der, cfg.domain)) |why|
+    if (try checkProfile(a, subject, pb.bytes, pb.signature, cfg.domain)) |why|
         return .{ .refused = .{ .status = if (std.mem.startsWith(u8, why, "the signature")) 401 else 400, .code = if (std.mem.startsWith(u8, why, "the signature")) "ERR_PROFILE_SIGNATURE" else "ERR_INVALID_PROFILE", .reason = why } };
-    return .{ .ok = .{ .handle = handle, .subject = subject, .bytes = bytes, .signature = der } };
+    return .{ .ok = .{ .handle = pb.handle, .subject = subject, .bytes = pb.bytes, .signature = pb.signature } };
 }
 
-fn decideProfile(a: Allocator, x: Value, cfg: Config) !ProfileDecision {
-    const bind: ?Value = if (try profileHandle(a, x)) |h| try latest(a, try handleName(a, h)) else null;
-    return profileDecision(a, x, cfg, bind);
-}
+/// What `profilable` hands on: what it looked up and decided (the handle, the binding's subject);
+/// the record and its signature the class reads from its own request's body.
+pub const ProfilePassed = struct { handle: []const u8, subject: []const u8 };
 
-fn profilable(a: Allocator, arg: Value) !Value {
-    return switch (try decideProfile(a, arg, try config(a))) {
-        .ok => check.pass(a, .{}),
-        .refused => |r| rejectOf(a, r),
+/// `profilable`: the profile row's check, over the handle's latest binding (the commit's condition).
+fn profilable(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
+    const a = c.a;
+    const bind: ?Value = if (try profileHandle(a, in.body)) |h| try latest(a, try handleName(a, h)) else null;
+    return switch (try profileDecision(a, in.method, in.body, try config(a), bind)) {
+        .ok => |p| .{ .pass = try sk.fields.toValue(a, ProfilePassed{ .handle = p.handle, .subject = p.subject }) },
+        .refused => |r| refuseOf(r),
     };
 }
 
-pub fn profileFact(a: Allocator, p: Profile, when: i128, request: []const u8) !Value {
+pub fn profileFact(a: Allocator, p: Profile, when: i128) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(try profileName(a, p.handle)));
     try m.put("handle", cbor.string(p.handle));
@@ -844,24 +722,32 @@ pub fn profileFact(a: Allocator, p: Profile, when: i128, request: []const u8) !V
     try m.put("profile", .{ .bytes = p.bytes });
     try m.put("signature", .{ .bytes = p.signature });
     try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
     return m.value();
 }
 
-fn profileStep(a: Allocator, in: Value) !Value {
-    const args = in.get("args") orelse return sk.report("no args");
-    const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
-    const cfg = try config(a);
-    const p = switch (try decideProfile(a, args, cfg)) {
-        .ok => |x| x,
-        .refused => |r| return errorAnswer(a, r),
+/// A profile's thread holds no fields: it is done in its one step.
+pub const None = struct {};
+
+/// The class `profile`: its one method `start` states the profile `profilable` passed, its record
+/// and signature read from the request's body, and answers.
+pub const profile = sk.Class(None, .{ .start = profileStart });
+
+fn profileStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const a = s.a;
+    const req = switch (in.kind) {
+        .request => |r| r,
+        else => return sk.report("profile: a request row's class"),
     };
-    const f = try profileFact(a, p, at(in), request);
+    if (req.passed.len < 1 or req.passed[0] == null) return sk.report("profile: the check onboard.profilable handed on nothing");
+    const p = try sk.fields.fromValue(ProfilePassed, a, req.passed[0].?);
+    const pb = (try parseProfile(a, req.body)) orelse return sk.report("profile: the body is not the shape the check passed");
+    const cfg = try config(a);
+    const f = try profileFact(a, .{ .handle = p.handle, .subject = p.subject, .bytes = pb.bytes, .signature = pb.signature }, in.at);
     _ = try sk.emitEvent(a, f);
     var out = cbor.MapBuilder.init(a);
     try out.put("handle", cbor.string(p.handle));
     try putProfileFields(a, &out, f, p.subject, cfg);
-    return jsonAnswer(a, 200, out.value());
+    return s.done(try jsonAnswer(a, 200, out.value()));
 }
 
 /// The fields a resolution and a search result carry for the handle's profile (skein #104): the
@@ -917,9 +803,10 @@ pub fn resolution(a: Allocator, cfg: Config, handle: []const u8, domain: []const
     return jsonAnswer(a, 200, m.value());
 }
 
-fn resolve(a: Allocator, arg: Value) !Value {
+fn resolveRead(r: *sk.Read, req: sk.Request) anyerror!Value {
+    const a = r.a;
     const cfg = try config(a);
-    const q = (try queryParam(a, Value.str(arg.get("query")) orelse "", "handle")) orelse "";
+    const q = (try queryParam(a, req.query, "handle")) orelse "";
     const p = try parseHandle(a, q, cfg.domain);
     if (p.handle.len == 0 or !isLabel(p.handle) or !eql(u8, p.domain, cfg.domain)) return resolution(a, cfg, p.handle, p.domain, null, null, null);
     return resolution(a, cfg, p.handle, p.domain, try latest(a, try handleName(a, p.handle)), try latest(a, try certificateName(a, p.handle)), try latest(a, try profileName(a, p.handle)));
@@ -958,9 +845,10 @@ pub fn pickResults(a: Allocator, rows: Value, domain: []const u8, n: usize) !str
     return .{ .picked = recs.items, .truncated = false };
 }
 
-fn search(a: Allocator, arg: Value) !Value {
+fn searchRead(r: *sk.Read, req: sk.Request) anyerror!Value {
+    const a = r.a;
     const cfg = try config(a);
-    const query = Value.str(arg.get("query")) orelse "";
+    const query = req.query;
     const n = try searchLimit(query, a);
     var results: std.ArrayList(Value) = .empty;
     var truncated = false;
@@ -989,13 +877,6 @@ fn search(a: Allocator, arg: Value) !Value {
 
 // ---------------------------------------------------------------- the manifest
 
-/// The instance's identity key from an input's `self.identity` (the kernel writes it), or null.
-pub fn identityOf(a: Allocator, in: Value) !?[]const u8 {
-    const self: Value = in.get("self") orelse return null;
-    const k = (try sk.keyOf(a, self.get("identity"))) orelse return null;
-    return if (sk.isKey(k)) k else null;
-}
-
 /// §5.1 (pure): the trust anchor — the instance's own key, the certificates' certifier — and the
 /// endpoints.
 pub fn manifestAnswer(a: Allocator, cfg: Config, identity: ?[]const u8) !Value {
@@ -1017,8 +898,8 @@ pub fn manifestAnswer(a: Allocator, cfg: Config, identity: ?[]const u8) !Value {
     return jsonAnswer(a, 200, m.value());
 }
 
-fn manifest(a: Allocator, in: Value) !Value {
-    return manifestAnswer(a, try config(a), try identityOf(a, in));
+fn manifestRead(r: *sk.Read, _: sk.Request) anyerror!Value {
+    return manifestAnswer(r.a, try config(r.a), if (r.self.identity) |*k| k else null);
 }
 
 // ---------------------------------------------------------------- tests
@@ -1027,17 +908,6 @@ const testing = std.testing;
 
 fn kv(a: Allocator, es: []const cbor.Entry) !Value {
     return .{ .map = try a.dupe(cbor.Entry, es) };
-}
-
-/// A request's fields as a step's args or a check's arg carry them.
-fn testReq(a: Allocator, method: []const u8, ct: ?[]const u8, body: []const u8) !Value {
-    var hs = cbor.MapBuilder.init(a);
-    if (ct) |c| try hs.put("content-type", cbor.string(c));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("method", cbor.string(method));
-    try m.put("headers", hs.value());
-    try m.put("body", .{ .bytes = body });
-    return m.value();
 }
 
 // A registration signed by @bsv/sdk's ProtoWallet (key 0x11…11): createSignature
@@ -1052,44 +922,6 @@ fn daveBody(a: Allocator) ![]u8 {
 
 fn nexus(a: Allocator) !Config {
     return configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"skein.nexus\",\"messagebox\":\"https://accounts.skein.nexus/messagebox\"}}}"));
-}
-
-test "route: each function only the way the kernel runs it" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const T = struct {
-        fn step(al: Allocator, f: []const u8) !Value {
-            return kv(al, &.{ .{ .key = "kind", .value = cbor.string("step") }, .{ .key = "args", .value = try kv(al, &.{.{ .key = "fn", .value = cbor.string(f) }}) } });
-        }
-        fn call(al: Allocator, f: []const u8, mode: ?[]const u8) !Value {
-            var m = cbor.MapBuilder.init(al);
-            try m.put("kind", cbor.string("call"));
-            try m.put("fn", cbor.string(f));
-            if (mode) |x| try m.put(x, .{ .bool = true });
-            return m.value();
-        }
-    };
-    try testing.expectEqual(Fn.register, route(try T.step(a, "register")).?);
-    try testing.expectEqual(Fn.profile, route(try T.step(a, "profile")).?);
-    // The host-side certifier's and the import's functions are gone.
-    try testing.expect(route(try T.step(a, "certified")) == null);
-    try testing.expect(route(try T.step(a, "imported")) == null);
-    try testing.expect(route(try T.call(a, "certifiable", "check")) == null);
-    try testing.expect(route(try T.call(a, "importable", "check")) == null);
-    try testing.expectEqual(Fn.registrable, route(try T.call(a, "registrable", "check")).?);
-    try testing.expectEqual(Fn.profilable, route(try T.call(a, "profilable", "check")).?);
-    try testing.expectEqual(Fn.resolve, route(try T.call(a, "resolve", "read")).?);
-    try testing.expectEqual(Fn.search, route(try T.call(a, "search", "read")).?);
-    try testing.expectEqual(Fn.manifest, route(try T.call(a, "manifest", "read")).?);
-    try testing.expect(route(try T.step(a, "resolve")) == null);
-    try testing.expect(route(try T.step(a, "registrable")) == null);
-    try testing.expect(route(try T.call(a, "register", "check")) == null);
-    try testing.expect(route(try T.call(a, "registrable", "read")) == null);
-    try testing.expect(route(try T.call(a, "registrable", null)) == null);
-    try testing.expect(route(try T.call(a, "search", "check")) == null);
-    try testing.expect(route(try T.step(a, "call")) == null);
-    try testing.expect(route(try T.call(a, "paymail", "read")) == null);
 }
 
 test "names, and the draw" {
@@ -1137,37 +969,37 @@ test "registrable: each refusal, and a pass for a new handle and for the key's o
     const cfg = try nexus(a);
     const k = sk.unhex(a, vector_key).?;
     const other = sk.unhex(a, other_key).?;
-    const x = try testReq(a, "POST", "application/json", try daveBody(a));
-    try testing.expectEqualStrings("dave", (try registration(a, x, k, cfg, null, null)).ok.username);
+    const x = try daveBody(a);
+    try testing.expectEqualStrings("dave", (try registration(a, "POST", x, k, cfg, null, null)).ok.username);
     // The key's own handle again (a re-issue) passes.
     const mine = try kv(a, &.{ .{ .key = "subject", .value = .{ .bytes = k } }, .{ .key = "messagebox", .value = cbor.string("https://old/messagebox") } });
     const held = try kv(a, &.{.{ .key = "handle", .value = cbor.string("dave") }});
-    try testing.expect((try registration(a, x, k, cfg, held, mine)) == .ok);
+    try testing.expect((try registration(a, "POST", x, k, cfg, held, mine)) == .ok);
     const R = struct {
         fn code(r: anytype) []const u8 {
             return r.refused.code;
         }
     };
-    try testing.expectEqualStrings("ERR_METHOD", R.code(try registration(a, try testReq(a, "GET", null, ""), k, cfg, null, null)));
-    try testing.expectEqualStrings("ERR_UNSIGNED", R.code(try registration(a, x, null, cfg, null, null)));
-    try testing.expectEqualStrings("ERR_INVALID_REGISTRATION", R.code(try registration(a, try testReq(a, "POST", null, "{"), k, cfg, null, null)));
-    try testing.expectEqualStrings("ERR_IDENTITY_MISMATCH", R.code(try registration(a, x, other, cfg, null, null)));
+    try testing.expectEqualStrings("ERR_METHOD", R.code(try registration(a, "GET", "", k, cfg, null, null)));
+    try testing.expectEqualStrings("ERR_UNSIGNED", R.code(try registration(a, "POST", x, null, cfg, null, null)));
+    try testing.expectEqualStrings("ERR_INVALID_REGISTRATION", R.code(try registration(a, "POST", "{", k, cfg, null, null)));
+    try testing.expectEqualStrings("ERR_IDENTITY_MISMATCH", R.code(try registration(a, "POST", x, other, cfg, null, null)));
     const lh = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"localhost\",\"messagebox\":\"m\"}}}"));
-    const bad = try registration(a, x, k, lh, null, null);
+    const bad = try registration(a, "POST", x, k, lh, null, null);
     try testing.expectEqual(@as(u16, 401), bad.refused.status);
     try testing.expectEqualStrings("ERR_REGISTRATION_SIGNATURE", bad.refused.code);
     const another = try kv(a, &.{.{ .key = "handle", .value = cbor.string("bob") }});
-    const r1 = try registration(a, x, k, cfg, another, null);
+    const r1 = try registration(a, "POST", x, k, cfg, another, null);
     try testing.expectEqualStrings("ERR_KEY_HAS_HANDLE", r1.refused.code);
     try testing.expectEqualStrings("already registered as bob", r1.refused.reason);
     const taken = try kv(a, &.{.{ .key = "subject", .value = .{ .bytes = other } }});
-    const r2 = try registration(a, x, k, cfg, null, taken);
+    const r2 = try registration(a, "POST", x, k, cfg, null, taken);
     try testing.expectEqual(@as(u16, 409), r2.refused.status);
     try testing.expectEqualStrings("username dave is taken", r2.refused.reason);
     const nomb = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"skein.nexus\"}}}"));
-    try testing.expectEqualStrings("ERR_NO_MESSAGEBOX", R.code(try registration(a, x, k, nomb, null, null)));
+    try testing.expectEqualStrings("ERR_NO_MESSAGEBOX", R.code(try registration(a, "POST", x, k, nomb, null, null)));
     // A held handle needs no configured messagebox: it keeps its own.
-    try testing.expect((try registration(a, x, k, nomb, held, mine)) == .ok);
+    try testing.expect((try registration(a, "POST", x, k, nomb, held, mine)) == .ok);
     try testing.expectEqualStrings("https://old/messagebox", messageboxFor(nomb, mine).?);
     try testing.expectEqualStrings("https://accounts.skein.nexus/messagebox", messageboxFor(cfg, null).?);
 }
@@ -1193,13 +1025,14 @@ test "the register facts and the answer" {
     defer arena.deinit();
     const a = arena.allocator();
     const reg = (try parseRegistration(a, try daveBody(a))).ok;
-    const req = try cbor.cidOfValue(a, cbor.string("request 1"));
     const serial = try base64(a, &([_]u8{7} ** 32));
-    const h = try handleFact(a, reg, "skein.nexus", "https://m", serial, 5, req);
+    const h = try handleFact(a, reg, "skein.nexus", "https://m", serial, 5);
+    try testing.expect(h.get("request") == null);
     try testing.expectEqualStrings("onboard/handle/dave", Value.str(h.get("event")).?);
     try testing.expectEqualSlices(u8, reg.key, Value.bytesOf(h.get("subject")).?);
     try testing.expectEqualStrings(serial, Value.str(h.get("serialNumber")).?);
-    const kf = try keyFact(a, reg, 5, req);
+    const kf = try keyFact(a, reg, 5);
+    try testing.expect(kf.get("request") == null);
     try testing.expectEqualStrings("onboard/key/" ++ vector_key, Value.str(kf.get("event")).?);
     // The certificate fact, and the registration's answer from it: the holder's copy and keyring.
     const bid = try cbor.cidOfValue(a, h);
@@ -1207,11 +1040,12 @@ test "the register facts and the answer" {
     const held = try kv(a, &.{.{ .key = "fields", .value = try kv(a, &.{.{ .key = "handle", .value = cbor.string("Y2lwaGVy") }}) }});
     const ring = try kv(a, &.{ .{ .key = "handle", .value = cbor.string("a2V5") }, .{ .key = "domain", .value = cbor.string("a2V5") } });
     const holder = try kv(a, &.{ .{ .key = "certificate", .value = held }, .{ .key = "keyringForSubject", .value = ring } });
-    const fact = try certificateFact(a, reg, "skein.nexus", "https://m", serial, bid, .{ .certificate = plain, .holder = holder }, 9, req);
+    const fact = try certificateFact(a, reg, "skein.nexus", "https://m", serial, bid, .{ .certificate = plain, .holder = holder }, 9);
     try testing.expectEqualStrings("onboard/certificate/dave", Value.str(fact.get("event")).?);
     try testing.expectEqualStrings("https://m", Value.str(fact.get("messagebox")).?);
     try testing.expectEqualSlices(u8, bid, Value.cidOf(fact.get("binding")).?);
     try testing.expect(fact.get("issue") == null);
+    try testing.expect(fact.get("request") == null);
     const ans = try registeredAnswer(a, fact);
     const j = try dagjson.decode(a, Value.bytesOf(ans.get("body")).?);
     try testing.expectEqualStrings(vector_key, Value.str(j.get("identityKey")).?);
@@ -1241,16 +1075,20 @@ test "the profile: its signature and shape, an avatar's URL, the decision" {
 
     const cfg = try nexus(a);
     const body = try std.fmt.allocPrint(a, "{{\"handle\":\"Dave\",\"record\":\"{s}\",\"signature\":\"{s}\"}}", .{ try base64(a, rec), sig });
-    const x = try testReq(a, "POST", "application/json", body);
     const bind = try kv(a, &.{.{ .key = "subject", .value = .{ .bytes = key } }});
-    const p = (try profileDecision(a, x, cfg, bind)).ok;
+    const p = (try profileDecision(a, "POST", body, cfg, bind)).ok;
     try testing.expectEqualStrings("dave", p.handle);
-    try testing.expectEqualStrings("ERR_NO_HANDLE", (try profileDecision(a, x, cfg, null)).refused.code);
+    try testing.expectEqualStrings("ERR_NO_HANDLE", (try profileDecision(a, "POST", body, cfg, null)).refused.code);
     const other = try kv(a, &.{.{ .key = "subject", .value = .{ .bytes = sk.unhex(a, other_key).? } }});
-    try testing.expectEqual(@as(u16, 401), (try profileDecision(a, x, cfg, other)).refused.status);
-    try testing.expectEqualStrings("ERR_INVALID_PROFILE", (try profileDecision(a, try testReq(a, "POST", null, "{\"handle\":\"dave\"}"), cfg, bind)).refused.code);
-    const req = try cbor.cidOfValue(a, cbor.string("p"));
-    const f = try profileFact(a, p, 1, req);
+    try testing.expectEqual(@as(u16, 401), (try profileDecision(a, "POST", body, cfg, other)).refused.status);
+    try testing.expectEqualStrings("ERR_INVALID_PROFILE", (try profileDecision(a, "POST", "{\"handle\":\"dave\"}", cfg, bind)).refused.code);
+    try testing.expectEqualStrings("ERR_METHOD", (try profileDecision(a, "GET", body, cfg, bind)).refused.code);
+    // The body as the class reads it again: the same record and signature the check verified.
+    const pb = (try parseProfile(a, body)).?;
+    try testing.expectEqualSlices(u8, p.bytes, pb.bytes);
+    try testing.expectEqualSlices(u8, p.signature, pb.signature);
+    const f = try profileFact(a, p, 1);
+    try testing.expect(f.get("request") == null);
     try testing.expectEqualStrings("onboard/profile/dave", Value.str(f.get("event")).?);
     var m = cbor.MapBuilder.init(a);
     try putProfileFields(a, &m, f, key, cfg);
@@ -1320,23 +1158,19 @@ test "search: the prefix, its order, the limit and truncated" {
     try testing.expectEqualStrings("anna", Value.str(two.picked[1].get("handle")).?);
 }
 
-test "the manifest: the instance's own key; none in the input → 503" {
+test "the manifest: the instance's own key; none (no self.identity) → 503" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const cfg = try configFrom(a, try dagjson.decode(a, "{\"config\":{\"onboard\":{\"domain\":\"1sat.app\",\"origin\":\"https://id.1sat.app/\",\"name\":\"1sat.app\"}}}"));
     const key = sk.unhex(a, vector_key).?;
-    // A read's input as the kernel writes it: self {handle, identity}.
-    const in = try kv(a, &.{.{ .key = "self", .value = try kv(a, &.{ .{ .key = "handle", .value = cbor.string("accounts") }, .{ .key = "identity", .value = .{ .bytes = key } } }) }});
-    try testing.expectEqualSlices(u8, key, (try identityOf(a, in)).?);
-    const one = try manifestAnswer(a, cfg, try identityOf(a, in));
+    const one = try manifestAnswer(a, cfg, key);
     try testing.expectEqual(@as(i128, 200), Value.intOf(one.get("status")).?);
     const j = try dagjson.decode(a, Value.bytesOf(one.get("body")).?);
     try testing.expectEqualStrings(vector_key, Value.str(j.get("metanet").?.get("trust").?.get("publicKey")).?);
     try testing.expectEqualStrings("1sat.app", Value.str(j.get("metanet").?.get("trust").?.get("name")).?);
     try testing.expectEqualStrings("https://id.1sat.app/.well-known/metanet-handles/resolve", Value.str(j.get("metanet").?.get("handles").?.get("resolve")).?);
     try testing.expectEqualStrings("1.0", Value.str(j.get("metanet").?.get("handles").?.get("version")).?);
-    try testing.expect((try identityOf(a, try kv(a, &.{}))) == null);
     try testing.expectEqual(@as(i128, 503), Value.intOf((try manifestAnswer(a, cfg, null)).get("status")).?);
 }
 
@@ -1425,6 +1259,38 @@ fn certBack(a: Allocator, v: Value) !certs.Certificate {
     };
 }
 
+/// The four key operations as the host's wallet answers them — the instance's ProtoWallet over the
+/// requests `keyRequests` makes — as `finish`'s continuation hands them on: {frame, check}.
+fn answered(a: Allocator, pw: PW, qs: [4]signer.Request) ![4]sk.Outcome {
+    var out: [4]sk.Outcome = undefined;
+    for (qs, &out) |q, *o| {
+        const proto: kd.Protocol = .{ .security_level = q.level, .name = q.protocol };
+        const cp: kd.Counterparty = switch (q.counterparty) {
+            .anyone => .{ .type_ = .anyone, .public_key = null },
+            .key => |k| .{ .type_ = .other, .public_key = try ec.PublicKey.fromSec1(&k) },
+            else => return error.TestUnexpectedResult,
+        };
+        const body: []const u8 = switch (q.op) {
+            .create_signature => blk: {
+                const sg = try pw.createSignature(a, .{ .protocol = proto, .key_id = q.key_id, .counterparty = cp, .hash_to_directly_sign = q.hash.? });
+                break :blk try a.dupe(u8, sg.asSlice());
+            },
+            .encrypt => try pw.encrypt(a, .{ .protocol = proto, .key_id = q.key_id, .counterparty = cp, .plaintext = q.data.? }),
+            else => return error.TestUnexpectedResult,
+        };
+        var v = cbor.MapBuilder.init(a);
+        try v.put("frame", .{ .bytes = try wire.okFrame(a, body) });
+        try v.put("check", cbor.string("verified"));
+        o.* = .{ .value = v.value() };
+    }
+    return out;
+}
+
+/// `finish`'s reading of the four outcomes over the instance's wallet: the answers.
+fn answersBy(a: Allocator, pw: PW, iss: *const Issue, u: *const Issue.Unsigned) !Answers {
+    return answersOf(a, &try answered(a, pw, try keyRequests(iss, u)));
+}
+
 test "a certificate the app issued verifies against the instance's identity key, and the registrant decrypts its fields" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1434,8 +1300,9 @@ test "a certificate the app issued verifies against the instance's identity key,
     const subject = (try subject_priv.publicKey()).toCompressedSec1();
     const iss = testIssue(a, inst.identity, subject);
     const u = try iss.unsigned(a);
-    // The four key operations as the host's wallet answers them: the instance's ProtoWallet.
-    const ans = try keyWork(a, PW.init(inst.priv), iss, u);
+    // The four key operations keyRequests asks, as the host's wallet answers them (the instance's
+    // ProtoWallet), read as `finish` reads its continuation.
+    const ans = try answersBy(a, PW.init(inst.priv), &iss, &u);
     const issued = (try iss.issued(a, u, ans)).ok;
     // Both copies verify (go-sdk's Certificate.Verify, as bsvz has it), certified by the instance.
     const plain = try certBack(a, issued.certificate);
@@ -1458,6 +1325,10 @@ test "a certificate the app issued verifies against the instance's identity key,
         const value = unbase64(a, Value.str(issued.holder.get("certificate").?.get("fields").?.get(name)).?).?;
         try testing.expectEqualStrings(text, try certs.decryptField(a, key[0..32].*, value));
     }
+    // The same copies bsvz's own certificate signing makes: the instance's signature over the
+    // preimage (createSignature over the data) equals the one over its digest.
+    const by_data = try PW.init(inst.priv).createSignature(a, .{ .protocol = .{ .security_level = 2, .name = SIGNATURE_PROTOCOL }, .key_id = &u.key_id, .data = u.plain_preimage });
+    try testing.expectEqualSlices(u8, by_data.asSlice(), ans.signatures[0].asSlice());
 }
 
 test "a signature that does not verify against the instance's key never states a certificate" {
@@ -1469,164 +1340,122 @@ test "a signature that does not verify against the instance's key never states a
     const subject = (try (try bz.primitives.ec.PrivateKey.fromBytes([_]u8{0x11} ** 32)).publicKey()).toCompressedSec1();
     const iss = testIssue(a, inst.identity, subject);
     const u = try iss.unsigned(a);
-    const good = try keyWork(a, PW.init(inst.priv), iss, u);
+    const good = try answersBy(a, PW.init(inst.priv), &iss, &u);
     // Another key's signatures: neither copy verifies.
-    try testing.expect(std.mem.indexOf(u8, (try iss.issued(a, u, try keyWork(a, PW.init(other), iss, u))).refused, "resolver's copy's signature does not verify") != null);
+    try testing.expect(std.mem.indexOf(u8, (try iss.issued(a, u, try answersBy(a, PW.init(other), &iss, &u))).refused, "resolver's copy's signature does not verify") != null);
     // The resolver's copy's signature on the holder's copy: refused.
     var swapped = good;
     swapped.signatures[1] = good.signatures[0];
     try testing.expect(std.mem.indexOf(u8, (try iss.issued(a, u, swapped)).refused, "holder's copy's signature does not verify") != null);
 }
 
-// A step's records, facts and launches (the SDK's signer.KeyOpsOn over them), for the step tests.
-const Steps = struct {
-    var a: Allocator = undefined;
-    var records: std.ArrayList(struct { cid: []const u8, v: Value }) = .empty;
-    var facts: std.ArrayList(struct { name: []const u8, rec: Value }) = .empty;
-    var launches: std.ArrayList([]const u8) = .empty;
-
-    fn reset(arena: Allocator) void {
-        a = arena;
-        records = .empty;
-        facts = .empty;
-        launches = .empty;
-    }
-    fn put(v: Value) ![]const u8 {
-        const c = try cbor.cidOfValue(a, v);
-        try records.append(a, .{ .cid = c, .v = v });
-        return c;
-    }
-    pub fn get(_: Allocator, c: []const u8) !Value {
-        for (records.items) |r| if (eql(u8, r.cid, c)) return r.v;
-        return error.NotFound;
-    }
-    pub fn fact(_: Allocator, name: []const u8) !?Value {
-        var last: ?Value = null;
-        for (facts.items) |f| if (eql(u8, f.name, name)) {
-            last = f.rec;
-        };
-        return last;
-    }
-    pub fn launch(_: Allocator, frame: []const u8) ![]u8 {
-        try launches.append(a, frame);
-        var o = cbor.MapBuilder.init(a);
-        try o.put("kind", cbor.string("thread"));
-        try o.put("sign", .{ .bytes = frame });
-        try o.put("nonce", cbor.int(@as(i64, @intCast(launches.items.len))));
-        return @constCast(try put(o.value()));
-    }
-    /// The thread's update after step `seq`: the signing threads it launched.
-    fn update(seq: i64, launched: []const []const u8, prev: ?[]const u8) ![]const u8 {
-        var u = cbor.MapBuilder.init(a);
-        try u.put("seq", cbor.int(seq));
-        const l = try a.alloc(Value, launched.len);
-        for (launched, l) |t, *x| x.* = cbor.cidv(t);
-        try u.put("launched", .{ .array = l });
-        if (prev) |p| try u.put("prev", cbor.cidv(p));
-        return put(u.value());
-    }
-    /// The signing thread `t` ended with `frame` (its fact kernel/thread/<t>); its `resolved` entry.
-    fn ended(t: []const u8, frame: []const u8) !Value {
-        var res = cbor.MapBuilder.init(a);
-        try res.put("frame", .{ .bytes = frame });
-        try res.put("check", cbor.string("host"));
-        var u = cbor.MapBuilder.init(a);
-        try u.put("state", cbor.string("finished"));
-        try u.put("result", res.value());
-        var rec = cbor.MapBuilder.init(a);
-        try rec.put("update", cbor.cidv(try put(u.value())));
-        try facts.append(a, .{ .name = try std.mem.concat(a, u8, &.{ "kernel/thread/", try cid.format(a, t) }), .rec = rec.value() });
-        var r = cbor.MapBuilder.init(a);
-        try r.put("thread", cbor.cidv(t));
-        try r.put("state", cbor.string("finished"));
-        try r.put("result", res.value());
-        return r.value();
-    }
-    fn input(identity: [33]u8, tip: ?[]const u8, resolved: []const Value) !Value {
-        var self = cbor.MapBuilder.init(a);
-        try self.put("identity", .{ .bytes = try a.dupe(u8, &identity) });
-        var in = cbor.MapBuilder.init(a);
-        try in.put("self", self.value());
-        if (tip) |t| try in.put("tip", cbor.cidv(t));
-        try in.put("resolved", .{ .array = try a.dupe(Value, resolved) });
-        return in.value();
-    }
-};
-
-test "B \"onboard launches all four signing threads in step 1\": the first step launches four and awaits; a resumed step launches none; the answers make the certificate" {
+test "keyRequests: the four key operations, their protocols, key IDs and counterparties, as frames" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    Steps.reset(a);
     const inst = try testInstance();
-    const host = PW.init(inst.priv);
     const subject = (try (try bz.primitives.ec.PrivateKey.fromBytes([_]u8{0x11} ** 32)).publicKey()).toCompressedSec1();
     const iss = testIssue(a, inst.identity, subject);
     const u = try iss.unsigned(a);
-    const W = bz.wallet.proto_wallet.ProtoWalletWith(signer.KeyOpsOn(Steps));
-    var pending: ?[]const u8 = null;
-    var failure: ?[]const u8 = null;
-    var pw: W = .{ .key_ops = .{ .a = a, .in = try Steps.input(inst.identity, null, &.{}), .pending = &pending, .failure = &failure } };
-
-    // Step 1: all four launched, NotYet.
-    try testing.expectError(error.NotYet, keyWork(a, pw, iss, u));
-    try testing.expectEqual(@as(usize, 4), Steps.launches.items.len);
-    var threads: [4][]const u8 = undefined;
-    for (&threads, 0..) |*t, i| t.* = Steps.records.items[i].cid; // each launch's origin
-    const ops = [4]signer.Op{ .create_signature, .create_signature, .encrypt, .encrypt };
-    for (Steps.launches.items, ops) |f, op| try testing.expectEqual(op, (try signer.decode(f)).op);
-    const up1 = try Steps.update(1, &threads, null);
-
-    // The host's answers, as its wallet gives them (the same operations on the instance's key).
-    const want = try keyWork(a, host, iss, u);
-    const bodies = [4][]const u8{ want.signatures[0].asSlice(), want.signatures[1].asSlice(), want.keyring[0], want.keyring[1] };
-
-    // Steps 2-4, each resumed by one thread: NotYet on a later one, nothing launched again.
-    var tip = up1;
-    for (0..3) |n| {
-        pw.key_ops.in = try Steps.input(inst.identity, tip, &.{try Steps.ended(threads[n], try signer.wire.okFrame(a, bodies[n]))});
-        try testing.expectError(error.NotYet, keyWork(a, pw, iss, u));
-        try testing.expectEqualSlices(u8, threads[3], pending.?);
-        try testing.expectEqual(@as(usize, 4), Steps.launches.items.len);
-        tip = try Steps.update(@intCast(n + 2), &.{}, tip);
+    const qs = try keyRequests(&iss, &u);
+    var digests: [2][32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(u.plain_preimage, &digests[0], .{});
+    std.crypto.hash.sha2.Sha256.hash(u.holder_preimage, &digests[1], .{});
+    for (qs, 0..) |q0, i| {
+        // As the signer app gets it: the frame, decoded.
+        const q = try signer.decode(try signer.encode(a, q0));
+        try testing.expectEqual(@as(u8, 2), q.level);
+        try testing.expect(q.privileged != true);
+        if (i < 2) {
+            try testing.expectEqual(signer.Op.create_signature, q.op);
+            try testing.expectEqualStrings(SIGNATURE_PROTOCOL, q.protocol);
+            try testing.expectEqualStrings(&u.key_id, q.key_id);
+            try testing.expect(q.counterparty == .anyone);
+            try testing.expectEqualSlices(u8, &digests[i], &q.hash.?);
+            try testing.expect(q.data == null);
+        } else {
+            try testing.expectEqual(signer.Op.encrypt, q.op);
+            try testing.expectEqualStrings(FIELD_PROTOCOL, q.protocol);
+            try testing.expectEqualStrings(FIELD_NAMES[i - 2], q.key_id);
+            try testing.expectEqualSlices(u8, &subject, &q.counterparty.key);
+            try testing.expectEqualSlices(u8, &iss.draw.keys[i - 2], q.data.?);
+        }
+        // The signer app's names: onboard asks under its two approved purposes.
+        try testing.expectEqualStrings(if (i < 2) "2/" ++ SIGNATURE_PROTOCOL else "2/" ++ FIELD_PROTOCOL, (try signer.nameFor(a, q)).?);
     }
-    // Step 5, resumed by the last: every answer (three from the threads' facts), the certificate.
-    pw.key_ops.in = try Steps.input(inst.identity, tip, &.{try Steps.ended(threads[3], try signer.wire.okFrame(a, bodies[3]))});
-    const ans = try keyWork(a, pw, iss, u);
-    try testing.expectEqual(@as(usize, 4), Steps.launches.items.len);
-    try testing.expect((try iss.issued(a, u, ans)) == .ok);
-
-    // A failed operation fails the issuing, with the wallet's message.
-    Steps.reset(a);
-    pw.key_ops.in = try Steps.input(inst.identity, null, &.{});
-    try testing.expectError(error.NotYet, keyWork(a, pw, iss, u));
-    var ts: [4][]const u8 = undefined;
-    for (&ts, 0..) |*t, i| t.* = Steps.records.items[i].cid;
-    const up = try Steps.update(1, &ts, null);
-    pw.key_ops.in = try Steps.input(inst.identity, up, &.{try Steps.ended(ts[0], try signer.wire.errorFrame(a, 1, "no wallet"))});
-    try testing.expectError(error.KeyOperationFailed, keyWork(a, pw, iss, u));
-    try testing.expectEqualStrings("no wallet", failure.?);
 }
 
-test "what the first step keeps comes back whole in a resumed step" {
+test "finish: a failed key operation fails the thread with the wallet's message; a failed thread too" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inst = try testInstance();
+    const subject = (try (try bz.primitives.ec.PrivateKey.fromBytes([_]u8{0x11} ** 32)).publicKey()).toCompressedSec1();
+    const iss = testIssue(a, inst.identity, subject);
+    const u = try iss.unsigned(a);
+    var outs = try answered(a, PW.init(inst.priv), try keyRequests(&iss, &u));
+    _ = try answersOf(a, &outs);
+    var e = cbor.MapBuilder.init(a);
+    try e.put("frame", .{ .bytes = try wire.errorFrame(a, 1, "no wallet") });
+    try e.put("check", cbor.string("host"));
+    outs[2] = .{ .value = e.value() };
+    try testing.expectError(error.Reported, answersOf(a, &outs));
+    try testing.expectEqualStrings("register: a key operation failed: no wallet", sk.errorText(error.Reported));
+    outs[2] = .{ .failed = .{ .kind = "cant-do", .message = "out of fuel" } };
+    try testing.expectError(error.Reported, answersOf(a, &outs));
+    try testing.expectEqualStrings("register: a key operation failed: out of fuel", sk.errorText(error.Reported));
+    try testing.expectError(error.Reported, answersOf(a, outs[0..3]));
+}
+
+test "register's fields and the check's pass data round-trip through sk.fields" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const inst = try testInstance();
     const iss = testIssue(a, inst.identity, sk.unhex(a, vector_key).?[0..33].*);
     const binding = try cbor.cidOfValue(a, cbor.string("binding"));
-    const request = try cbor.cidOfValue(a, cbor.string("request"));
-    const st = try stateOf(a, try cbor.decode(a, try cbor.encode(a, try stateValue(a, .{ .issue = iss, .messagebox = "https://m", .binding = binding, .request = request, .at = 9 }))));
-    try testing.expectEqualStrings("dave", st.issue.handle);
-    try testing.expectEqualSlices(u8, &iss.draw.serial, &st.issue.draw.serial);
-    try testing.expectEqualSlices(u8, &iss.draw.keys[1], &st.issue.draw.keys[1]);
-    try testing.expectEqualSlices(u8, &iss.draw.ivs[0], &st.issue.draw.ivs[0]);
-    try testing.expectEqualSlices(u8, &iss.certifier, &st.issue.certifier);
-    try testing.expectEqualSlices(u8, binding, st.binding);
-    try testing.expectEqual(@as(i128, 9), st.at);
-    // The same draw gives the same copies: a step that runs again asks the same key operations.
+    const r = try sk.fields.decode(Register, a, try sk.fields.encode(a, Register{ .issue = iss, .messagebox = "https://m", .binding = binding, .at = 9 }));
+    try testing.expectEqualStrings("dave", r.issue.handle);
+    try testing.expectEqualStrings("skein.nexus", r.issue.domain);
+    try testing.expectEqualSlices(u8, &iss.draw.serial, &r.issue.draw.serial);
+    try testing.expectEqualSlices(u8, &iss.draw.keys[1], &r.issue.draw.keys[1]);
+    try testing.expectEqualSlices(u8, &iss.draw.ivs[0], &r.issue.draw.ivs[0]);
+    try testing.expectEqualSlices(u8, &iss.certifier, &r.issue.certifier);
+    try testing.expectEqualSlices(u8, &iss.subject, &r.issue.subject);
+    try testing.expectEqualSlices(u8, binding, r.binding);
+    try testing.expectEqualStrings("https://m", r.messagebox);
+    try testing.expectEqual(@as(i64, 9), r.at);
+    // The same draw gives the same copies: `finish` checks the copies `start` asked to be signed.
     const ua = try iss.unsigned(a);
-    const ub = try st.issue.unsigned(a);
+    const ub = try r.issue.unsigned(a);
     try testing.expectEqualSlices(u8, ua.plain_preimage, ub.plain_preimage);
     try testing.expectEqualSlices(u8, ua.holder_preimage, ub.holder_preimage);
+    const p = try sk.fields.fromValue(Passed, a, try sk.fields.toValue(a, Passed{ .handle = "dave", .subject = iss.subject, .messagebox = "https://m", .new_key = true }));
+    try testing.expectEqualStrings("dave", p.handle);
+    try testing.expectEqualSlices(u8, &iss.subject, &p.subject);
+    try testing.expect(p.new_key);
+    const pp = try sk.fields.fromValue(ProfilePassed, a, try sk.fields.toValue(a, ProfilePassed{ .handle = "dave", .subject = &iss.subject }));
+    try testing.expectEqualSlices(u8, &iss.subject, pp.subject);
+}
+
+test "the program: its classes, checks and reads are the manifest's handlers and checks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try dagjson.decode(a, @import("app_json").text);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (m.get("routes").?.array) |r| {
+        try names.append(a, Value.str(r.get("handler")).?);
+        if (r.get("checks")) |cs| for (cs.array) |c| try names.append(a, Value.str(c).?);
+    }
+    var n: usize = 0;
+    inline for (.{ spec.classes, spec.checks, spec.reads }) |group|
+        inline for (@typeInfo(@TypeOf(group)).@"struct".fields) |f| {
+            var found = false;
+            for (names.items) |x| found = found or eql(u8, x, NAME ++ "." ++ f.name);
+            try testing.expect(found);
+            n += 1;
+        };
+    try testing.expectEqual(names.items.len, n);
+    try testing.expect(register.has("start") and register.has("finish") and !register.has("next"));
 }

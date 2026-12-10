@@ -1,5 +1,5 @@
 // skein-onboard: the host's BRC-169 server, a skein app (skein next, event-first). Zig 0.16.0,
-// wasm32-wasi, over the SDK (skein-sdk: `cbor`, `sk`, `app`, `check`, `dagjson`, `signer`, and `bsvz`
+// wasm32-wasi, over the SDK (skein-sdk: `cbor`, `sk`, `app`, `dagjson`, `signer`, and `bsvz`
 // for the signature checks and the BRC-52 certificate code) — a path dependency on a local skein-sdk
 // worktree while skein next is local.
 //
@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
 
 fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     // No wallet, no chain: the codecs, the program helpers, the signer client, and bsvz (the
-    // signature checks, the ProtoWallet, `bsvz.auth.certificates`, BRC-52).
+    // signature checks, the anyone ProtoWallet's verifySignature, `bsvz.auth.certificates`, BRC-52).
     const sdk = b.dependency("skein_sdk", .{ .target = t, .optimize = o, .wallet = false, .chain = false });
     return b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -54,7 +54,6 @@ fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMod
             .{ .name = "cbor", .module = sdk.module("cbor") },
             .{ .name = "sk", .module = sdk.module("sk") },
             .{ .name = "app", .module = sdk.module("app") },
-            .{ .name = "check", .module = sdk.module("check") },
             .{ .name = "dagjson", .module = sdk.module("dagjson") },
             .{ .name = "signer", .module = sdk.module("signer") },
             .{ .name = "bsvz", .module = sdk.module("bsvz") },
