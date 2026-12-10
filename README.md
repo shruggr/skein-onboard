@@ -29,7 +29,8 @@ at, `POST /kernel/sign` (role `user`, handler `kernel.sign`): an image that inst
 other party is not part of it): `calls: {"signer": ["2/certificate signature", "2/certificate field
 encryption"]}`. Root approves them at install.
 Per-deployment settings are `config.onboard` in
-`etc/app.json`: `domain`, `origin`, `messagebox`, `name`, `note`, `icon`, `ordfs`.
+`etc/app.json`: `domain`, `origin`, `messagebox`, `name`, `note`, `icon`, `ordfs` (read by path, the installed
+file `onboard/app/etc/app.json`).
 
 ## Facts
 
@@ -40,7 +41,7 @@ Per-deployment settings are `config.onboard` in
 |---|---|---|
 | `onboard/handle/<h>` | issue | `{handle, domain, subject: bytes(33), messagebox, serialNumber, at}` |
 | `onboard/key/<hex>` | key (its first registration) | `{handle, subject, at}` |
-| `onboard/certificate/<h>` | issue | `{handle, domain, subject, messagebox, serialNumber, binding: CID, certificate, holder: {certificate, keyringForSubject}, at}` |
+| `onboard/certificate/<h>` | issue | `{handle, domain, subject, messagebox, serialNumber, certificate, holder: {certificate, keyringForSubject}, at}` (the issue's `onboard/handle/<h>` is the one with the same `serialNumber`) |
 | `onboard/profile/<h>` | profile written | `{handle, subject, profile: bytes, signature: bytes, at}` |
 
 The serial number, the two field keys and their IVs are drawn from the step's randomness in the
@@ -70,8 +71,8 @@ anyone, over the copy's preimage digest; encrypt of each field key under `[2, "c
 encryption"]`, key ID the field name, counterparty the registrant) are BRC-100 frames (`keyRequests`)
 launched as signing threads through the signer app.
 
-- `start`: the draw made, the binding and the key's fact (first time) stated, the four signing threads
-  launched; it waits on all four (`finish`), the draw and the binding's CID in its fields.
+- `start`: the draw made, the binding and the key's fact (first time) stated (`s.state`), the four signing
+  threads launched (`signer.launch(s, frame)`); it waits on all four (`finish`), the draw in its fields.
 - `finish` runs once all four are at rest, on their outcomes in order. A failed operation fails the
   thread: no certificate is stated. Both copies are checked against `self.identity` (bsvz's
   `Certificate.verify`, as anyone checks it; an encrypted field key is the host's answer, encrypted for

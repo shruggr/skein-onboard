@@ -15,8 +15,9 @@
 //!
 //!   onboard/handle/<h>       one per issue: {handle, domain, subject, messagebox, serialNumber, at}
 //!   onboard/key/<hex>        the key's one handle, on its first registration: {handle, subject, at}
-//!   onboard/certificate/<h>  one per issue: {handle, domain, subject, messagebox, serialNumber, binding,
-//!                            certificate, holder: {certificate, keyringForSubject}, at}
+//!   onboard/certificate/<h>  one per issue: {handle, domain, subject, messagebox, serialNumber,
+//!                            certificate, holder: {certificate, keyringForSubject}, at} — the issue's
+//!                            handle fact is the one with its serialNumber
 //!   onboard/profile/<h>      one per profile written: {handle, subject, profile, signature, at}
 //!
 //! A program of the step model (sk.program): the classes `register` and `profile`, the checks
@@ -38,7 +39,6 @@
 //! names onboard may ask the signer app under are in etc/app.json `calls` (level + protocol).
 const std = @import("std");
 const cbor = @import("cbor");
-const cid = cbor.cidm;
 const sk = @import("sk");
 const app = @import("app");
 const dagjson = @import("dagjson");
@@ -108,7 +108,7 @@ pub const Config = struct {
     messagebox: ?[]const u8 = null,
 };
 
-/// `config.onboard` of the app record.
+/// `config.onboard` of the app's manifest.
 pub fn configFrom(a: Allocator, manifest_rec: Value) !Config {
     const all: Value = manifest_rec.get("config") orelse .null;
     const c: Value = all.get(NAME) orelse .null;
@@ -131,8 +131,10 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (x.len == 0) null else x;
 }
 
-fn config(a: Allocator) !Config {
-    return configFrom(a, try app.manifestOf(a, NAME));
+/// The installed manifest's `config.onboard`, read through the context `c` (a check's, a step's or a
+/// read's): the file `onboard/app/etc/app.json`.
+fn config(c: anytype) !Config {
+    return configFrom(c.a, try app.manifestOf(c, NAME));
 }
 
 // ---------------------------------------------------------------- small parts
@@ -223,12 +225,13 @@ pub fn profileName(a: Allocator, h: []const u8) ![]u8 {
     return concat(a, PROFILE_FACT, h);
 }
 
-/// The latest fact under `name` (one backward step in the index), its record, or null.
-fn latest(a: Allocator, name: []const u8) !?Value {
-    var q = cbor.MapBuilder.init(a);
+/// The latest fact under `name` (one backward step in the index), its record, or null; looked up
+/// through the context `c` (a check's, a step's or a read's).
+fn latest(c: anytype, name: []const u8) !?Value {
+    var q = cbor.MapBuilder.init(c.a);
     try q.put("name", cbor.string(name));
     try q.put("latest", .{ .bool = true });
-    const rows = try sk.events(a, q.value());
+    const rows = try c.facts(q.value());
     if (rows != .array or rows.array.len == 0) return null;
     return rows.array[rows.array.len - 1].get("record");
 }
@@ -359,13 +362,13 @@ pub const Passed = struct { handle: []const u8, subject: [33]u8, messagebox: []c
 /// conditions); its pass is its decision.
 fn registrable(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
     const a = c.a;
-    const cfg = try config(a);
+    const cfg = try config(c);
     const sender: ?[]const u8 = if (in.sender) |*s| &s.key else null;
     var key_rec: ?Value = null;
     var bind_rec: ?Value = null;
     if (try usernameOf(a, in.body)) |r| {
-        key_rec = try latest(a, try keyName(a, r.key));
-        bind_rec = try latest(a, try handleName(a, r.username));
+        key_rec = try latest(c, try keyName(a, r.key));
+        bind_rec = try latest(c, try handleName(a, r.username));
     }
     return switch (try registration(a, in.method, in.body, sender, cfg, key_rec, bind_rec)) {
         .ok => |r| .{ .pass = try sk.fields.toValue(a, Passed{
@@ -412,8 +415,8 @@ pub fn messageboxFor(cfg: Config, bind_rec: ?Value) ?[]const u8 {
 /// revocationOutpoint, fields, signature}`, the keys and the signature hex.
 pub const Issued = struct { certificate: Value, holder: Value };
 
-/// `register`'s fields: what `start` drew and stated, for `finish`.
-pub const Register = struct { issue: Issue, messagebox: []const u8, binding: []const u8, at: i64 };
+/// `register`'s fields: what `start` drew, for `finish`.
+pub const Register = struct { issue: Issue, messagebox: []const u8, at: i64 };
 
 /// The class `register`: the request's thread. `start` on the request, `finish` on the four key
 /// operations' outcomes.
@@ -429,22 +432,21 @@ fn registerStart(f: *Register, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     if (req.passed.len < 1 or req.passed[0] == null) return sk.report("register: the check onboard.registrable handed on nothing");
     const p = try sk.fields.fromValue(Passed, a, req.passed[0].?);
     const identity = s.self.identity orelse return sk.report("register: no identity key (self.identity)");
-    const cfg = try config(a);
+    const cfg = try config(s);
     var b: [32 * 5]u8 = undefined;
     s.random(&b);
     f.* = .{
         .issue = .{ .handle = p.handle, .domain = cfg.domain, .subject = p.subject, .certifier = identity, .draw = drawOf(b) },
         .messagebox = p.messagebox,
-        .binding = "",
         .at = in.at,
     };
     const reg = Registration{ .username = p.handle, .key = &f.issue.subject, .signature = "" };
-    f.binding = try sk.emitEvent(a, try handleFact(a, reg, cfg.domain, p.messagebox, try base64(a, &f.issue.draw.serial), in.at));
-    if (p.new_key) _ = try sk.emitEvent(a, try keyFact(a, reg, in.at));
+    try s.state(try handleFact(a, reg, cfg.domain, p.messagebox, try base64(a, &f.issue.draw.serial), in.at));
+    if (p.new_key) try s.state(try keyFact(a, reg, in.at));
     const u = try f.issue.unsigned(a);
     const qs = try keyRequests(&f.issue, &u);
     var ids: [4]sk.ThreadId = undefined;
-    for (qs, &ids) |q, *id| id.* = try signer.launch(a, try signer.encode(a, q));
+    for (qs, &ids) |q, *id| id.* = try signer.launch(s, try signer.encode(a, q));
     return s.wait(&ids, "finish");
 }
 
@@ -484,8 +486,8 @@ fn registerFinish(f: *Register, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
         .refused => |why| return sk.report(why),
     };
     const reg = Registration{ .username = f.issue.handle, .key = &f.issue.subject, .signature = "" };
-    const fact = try certificateFact(a, reg, f.issue.domain, f.messagebox, try base64(a, &f.issue.draw.serial), f.binding, issued, f.at);
-    _ = try sk.emitEvent(a, fact);
+    const fact = try certificateFact(a, reg, f.issue.domain, f.messagebox, try base64(a, &f.issue.draw.serial), issued, f.at);
+    try s.state(fact);
     return s.done(try registeredAnswer(a, fact));
 }
 
@@ -620,7 +622,8 @@ pub fn certValue(a: Allocator, c: certs.Certificate) !Value {
     return m.value();
 }
 
-pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, binding: []const u8, issued: Issued, when: i128) !Value {
+/// The certificate fact: the issue's handle fact (`handleFact`) carries the same `serialNumber`.
+pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, messagebox: []const u8, serial: []const u8, issued: Issued, when: i128) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(try certificateName(a, reg.username)));
     try m.put("handle", cbor.string(reg.username));
@@ -628,7 +631,6 @@ pub fn certificateFact(a: Allocator, reg: Registration, domain: []const u8, mess
     try m.put("subject", .{ .bytes = reg.key });
     try m.put("messagebox", cbor.string(messagebox));
     try m.put("serialNumber", cbor.string(serial));
-    try m.put("binding", cbor.cidv(binding));
     try m.put("certificate", issued.certificate);
     try m.put("holder", issued.holder);
     try m.put("at", cbor.int(when));
@@ -707,8 +709,8 @@ pub const ProfilePassed = struct { handle: []const u8, subject: []const u8 };
 /// `profilable`: the profile row's check, over the handle's latest binding (the commit's condition).
 fn profilable(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
     const a = c.a;
-    const bind: ?Value = if (try profileHandle(a, in.body)) |h| try latest(a, try handleName(a, h)) else null;
-    return switch (try profileDecision(a, in.method, in.body, try config(a), bind)) {
+    const bind: ?Value = if (try profileHandle(a, in.body)) |h| try latest(c, try handleName(a, h)) else null;
+    return switch (try profileDecision(a, in.method, in.body, try config(c), bind)) {
         .ok => |p| .{ .pass = try sk.fields.toValue(a, ProfilePassed{ .handle = p.handle, .subject = p.subject }) },
         .refused => |r| refuseOf(r),
     };
@@ -741,9 +743,9 @@ fn profileStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     if (req.passed.len < 1 or req.passed[0] == null) return sk.report("profile: the check onboard.profilable handed on nothing");
     const p = try sk.fields.fromValue(ProfilePassed, a, req.passed[0].?);
     const pb = (try parseProfile(a, req.body)) orelse return sk.report("profile: the body is not the shape the check passed");
-    const cfg = try config(a);
+    const cfg = try config(s);
     const f = try profileFact(a, .{ .handle = p.handle, .subject = p.subject, .bytes = pb.bytes, .signature = pb.signature }, in.at);
-    _ = try sk.emitEvent(a, f);
+    try s.state(f);
     var out = cbor.MapBuilder.init(a);
     try out.put("handle", cbor.string(p.handle));
     try putProfileFields(a, &out, f, p.subject, cfg);
@@ -805,11 +807,11 @@ pub fn resolution(a: Allocator, cfg: Config, handle: []const u8, domain: []const
 
 fn resolveRead(r: *sk.Read, req: sk.Request) anyerror!Value {
     const a = r.a;
-    const cfg = try config(a);
+    const cfg = try config(r);
     const q = (try queryParam(a, req.query, "handle")) orelse "";
     const p = try parseHandle(a, q, cfg.domain);
     if (p.handle.len == 0 or !isLabel(p.handle) or !eql(u8, p.domain, cfg.domain)) return resolution(a, cfg, p.handle, p.domain, null, null, null);
-    return resolution(a, cfg, p.handle, p.domain, try latest(a, try handleName(a, p.handle)), try latest(a, try certificateName(a, p.handle)), try latest(a, try profileName(a, p.handle)));
+    return resolution(a, cfg, p.handle, p.domain, try latest(r, try handleName(a, p.handle)), try latest(r, try certificateName(a, p.handle)), try latest(r, try profileName(a, p.handle)));
 }
 
 // ---------------------------------------------------------------- search
@@ -847,7 +849,7 @@ pub fn pickResults(a: Allocator, rows: Value, domain: []const u8, n: usize) !str
 
 fn searchRead(r: *sk.Read, req: sk.Request) anyerror!Value {
     const a = r.a;
-    const cfg = try config(a);
+    const cfg = try config(r);
     const query = req.query;
     const n = try searchLimit(query, a);
     var results: std.ArrayList(Value) = .empty;
@@ -856,7 +858,7 @@ fn searchRead(r: *sk.Read, req: sk.Request) anyerror!Value {
         var q = cbor.MapBuilder.init(a);
         try q.put("prefix", cbor.string(try handleName(a, prefix)));
         try q.put("latest", .{ .bool = true });
-        const pick = try pickResults(a, try sk.events(a, q.value()), cfg.domain, n);
+        const pick = try pickResults(a, try r.facts(q.value()), cfg.domain, n);
         truncated = pick.truncated;
         for (pick.picked) |rec| {
             const h = Value.str(rec.get("handle")).?;
@@ -864,7 +866,7 @@ fn searchRead(r: *sk.Read, req: sk.Request) anyerror!Value {
             var m = cbor.MapBuilder.init(a);
             try m.put("handle", cbor.string(h));
             try m.put("identityKey", cbor.string(try std.fmt.allocPrint(a, "{x}", .{subject})));
-            if (try latest(a, try profileName(a, h))) |p| try putProfileFields(a, &m, p, subject, cfg);
+            if (try latest(r, try profileName(a, h))) |p| try putProfileFields(a, &m, p, subject, cfg);
             try results.append(a, m.value());
         }
     }
@@ -899,7 +901,7 @@ pub fn manifestAnswer(a: Allocator, cfg: Config, identity: ?[]const u8) !Value {
 }
 
 fn manifestRead(r: *sk.Read, _: sk.Request) anyerror!Value {
-    return manifestAnswer(r.a, try config(r.a), if (r.self.identity) |*k| k else null);
+    return manifestAnswer(r.a, try config(r), if (r.self.identity) |*k| k else null);
 }
 
 // ---------------------------------------------------------------- tests
@@ -1035,15 +1037,16 @@ test "the register facts and the answer" {
     try testing.expect(kf.get("request") == null);
     try testing.expectEqualStrings("onboard/key/" ++ vector_key, Value.str(kf.get("event")).?);
     // The certificate fact, and the registration's answer from it: the holder's copy and keyring.
-    const bid = try cbor.cidOfValue(a, h);
     const plain = try kv(a, &.{.{ .key = "serialNumber", .value = cbor.string(serial) }});
     const held = try kv(a, &.{.{ .key = "fields", .value = try kv(a, &.{.{ .key = "handle", .value = cbor.string("Y2lwaGVy") }}) }});
     const ring = try kv(a, &.{ .{ .key = "handle", .value = cbor.string("a2V5") }, .{ .key = "domain", .value = cbor.string("a2V5") } });
     const holder = try kv(a, &.{ .{ .key = "certificate", .value = held }, .{ .key = "keyringForSubject", .value = ring } });
-    const fact = try certificateFact(a, reg, "skein.nexus", "https://m", serial, bid, .{ .certificate = plain, .holder = holder }, 9);
+    const fact = try certificateFact(a, reg, "skein.nexus", "https://m", serial, .{ .certificate = plain, .holder = holder }, 9);
     try testing.expectEqualStrings("onboard/certificate/dave", Value.str(fact.get("event")).?);
     try testing.expectEqualStrings("https://m", Value.str(fact.get("messagebox")).?);
-    try testing.expectEqualSlices(u8, bid, Value.cidOf(fact.get("binding")).?);
+    // The certificate fact and the issue's handle fact share the serial number (no binding hash).
+    try testing.expectEqualStrings(Value.str(h.get("serialNumber")).?, Value.str(fact.get("serialNumber")).?);
+    try testing.expect(fact.get("binding") == null);
     try testing.expect(fact.get("issue") == null);
     try testing.expect(fact.get("request") == null);
     const ans = try registeredAnswer(a, fact);
@@ -1413,8 +1416,7 @@ test "register's fields and the check's pass data round-trip through sk.fields" 
     const a = arena.allocator();
     const inst = try testInstance();
     const iss = testIssue(a, inst.identity, sk.unhex(a, vector_key).?[0..33].*);
-    const binding = try cbor.cidOfValue(a, cbor.string("binding"));
-    const r = try sk.fields.decode(Register, a, try sk.fields.encode(a, Register{ .issue = iss, .messagebox = "https://m", .binding = binding, .at = 9 }));
+    const r = try sk.fields.decode(Register, a, try sk.fields.encode(a, Register{ .issue = iss, .messagebox = "https://m", .at = 9 }));
     try testing.expectEqualStrings("dave", r.issue.handle);
     try testing.expectEqualStrings("skein.nexus", r.issue.domain);
     try testing.expectEqualSlices(u8, &iss.draw.serial, &r.issue.draw.serial);
@@ -1422,7 +1424,6 @@ test "register's fields and the check's pass data round-trip through sk.fields" 
     try testing.expectEqualSlices(u8, &iss.draw.ivs[0], &r.issue.draw.ivs[0]);
     try testing.expectEqualSlices(u8, &iss.certifier, &r.issue.certifier);
     try testing.expectEqualSlices(u8, &iss.subject, &r.issue.subject);
-    try testing.expectEqualSlices(u8, binding, r.binding);
     try testing.expectEqualStrings("https://m", r.messagebox);
     try testing.expectEqual(@as(i64, 9), r.at);
     // The same draw gives the same copies: `finish` checks the copies `start` asked to be signed.
