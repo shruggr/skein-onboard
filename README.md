@@ -23,7 +23,9 @@ registration waits on.
 `image/` puts the public paths at the instance's root: `POST /account/register`, `POST /account/profile`,
 `GET /manifest.json`, `GET /.well-known/metanet-handles/resolve`, `GET /.well-known/metanet-handles/search`.
 It installs the signer app beside onboard: an image that installs onboard needs it (each signing thread's one
-step asks the host's wallet for the instance's key; no route is needed for it).
+step asks the host's wallet for the instance's key; no route is needed for it). Its `etc/routes.json` carries
+skein's handshake row (`POST /.well-known/auth`, role `anyone`, `kernel.session`): the BRC-104 sessions
+`/account/register` and `/account/profile` need are the instance's facts, made by that row.
 
 `etc/app.json` names the key work onboard may ask the signer app for, by purpose (level and protocol; the
 other party is not part of it): `calls: {"signer": ["2/certificate signature", "2/certificate field
